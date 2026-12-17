@@ -1,0 +1,9 @@
+* text=auto eol=lf
+*.jpg binary
+*.jpeg binary
+*.png binary
+*.ico binary
+*.icc binary
+*.onnx binary
+*.wasm binary
+*.cmd text eol=crlf

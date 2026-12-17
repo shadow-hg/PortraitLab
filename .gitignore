@@ -1,0 +1,41 @@
+# Credentials and local configuration
+.env
+.env.*
+!.env.example
+*.dpapi
+*.secret
+*.pem
+*.key
+*.pfx
+*.p12
+secrets/
+
+# Never version personal libraries or user media
+*.sqlite*
+*.db
+*.db-*
+*.arw
+*.cr2
+*.cr3
+*.nef
+*.dng
+*.raf
+*.rw2
+*.orf
+*.heic
+*.heif
+*.xmp
+*.plab.json
+Photos/
+originals/
+library-data/
+.portraitlab-data/
+exports/
+
+# Rust build artifacts and local temp files
+native/target/
+/dist/
+.local/
+tmp/
+*.log
+.cache/
