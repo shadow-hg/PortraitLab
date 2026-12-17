@@ -462,6 +462,9 @@ impl MaskCombine {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct BrushStroke {
+    /// Closed object outlines are filled; legacy and manual strokes remain brush paths.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub filled: bool,
     pub points: Vec<[f32; 2]>,
     pub radius: f32,
     pub erase: bool,
@@ -679,6 +682,9 @@ impl Recipe {
         }
         if before.color.bw != after.color.bw && after.color.bw.enabled {
             out.push(("黑白".into(), "已开启".into()));
+        }
+        if before.inpaint_strokes != after.inpaint_strokes {
+            out.insert(0, ("局部消除".into(), format!("{} 处", after.inpaint_strokes.len())));
         }
         if before.layers != after.layers && !after.layers.is_empty() {
             out.push(("局部蒙版".into(), format!("{} 层", after.layers.len())));
@@ -1437,7 +1443,7 @@ pub fn apply_adjust_with_meta(
     } else {
         let enabled_cnt = next.layers.iter().filter(|l| l.enabled).count();
         if enabled_cnt >= 16 {
-            bail!("启用的局部蒙版已达 16 层 GPU 上限，请先调用 manage_mask 删除或禁用不需要的蒙版");
+            bail!("最多同时启用 16 层局部蒙版，请先关闭或删除不需要的蒙版");
         }
         let mut layer = MaskLayer {
             id: mask_id.clone(),
@@ -1615,7 +1621,7 @@ pub fn apply_manage_mask(
                 let already = next.layers.iter().any(|l| l.id == mid && l.enabled);
                 let enabled_cnt = next.layers.iter().filter(|l| l.enabled).count();
                 if !already && enabled_cnt >= 16 {
-                    bail!("启用的局部蒙版已达 16 层 GPU 上限");
+                    bail!("最多同时启用 16 层局部蒙版");
                 }
             }
             let layer = next

@@ -65,7 +65,6 @@ fn clear(cache: &mut OnnxSessionCache) {
     if CLOSING.load(Ordering::Acquire) {
         cache.env = None;
         cache.dll_path = None;
-        cache.active_provider = "已关闭".into();
     }
 }
 fn expire() {

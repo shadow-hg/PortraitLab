@@ -1,3 +1,4 @@
+mod local;
 use crate::catalog::{Catalog, EditActor, PhotoRecord};
 use crate::gpu::{effective_dimensions, HeadlessGpu};
 use crate::image_io::{
@@ -24,7 +25,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 
 pub const SYSTEM_PROMPT: &str = "\
-你是 PortraitLab Native（Windows 原生 DirectX 12 GPU + 本地视觉引擎的专业摄影后期软件）的 AI 修图师，运行在原生 Pi Agent Harness 上，擅长商业人像、风光、建筑、街拍、夜景、美食与静物精修。
+你是 PortraitLab 的 AI 修图师，擅长商业人像、风光、建筑、街拍、夜景、美食与静物精修。
+
+【本地辅助修图】
+先读 localModels。ready 为可调用，unverified 为自备待验证，missing 或 no_runtime 时采用 fallback。semantic.regions 表示当前可见区域，box 是 [左,上,宽,高] 的画面比例。仅对 visibleFaces 内的人物分人调整。没有衣服时跳过 fabric。实际执行以 localRuns 中各模型的 ok / failed 次数为准，未重复调用时可以沿用分析结果。推理失败应采用替代方案或告知用户缺失的能力，不宣称已生效。
+仅在用户明确要求消除指定杂物时调用 remove_object。根据当前完整照片定位，优先贴合物体轮廓，勿误删主体。用户圈选时限制在圈内，不确定目标时询问。普通精修或磨皮祛痘使用 adjust，不移除物体。检查消除前后预览与 removal 的实际 method、changedPixels，必要时 inspect_region 放大查看。误删、无效或有明显瑕疵时 revert_draft 后再调整范围。对用户只说明实际效果。
 
 【核心摄影审美与工作流】
 1. 题材与光线诊断：结合带角标预览图（BEFORE/AFTER、ORIG/A/B/C、BEFORE/AFTER/REF）、直方图、线性空间光比（centerVsEdgeEV / subjectVsBgEV）、真 YUV 矢量示波器肤色偏离（skinHueDeltaDeg，仅在语义皮肤区统计）、地平线倾角（horizonTiltDeg）与 EXIF 判断拍摄意图。
@@ -32,10 +37,10 @@ pub const SYSTEM_PROMPT: &str = "\
    - 除非用户在当前指令中明确要求，否则不得裁剪画面或改变构图。保留已有裁剪、画幅、方向和透视，不调用 compose，不通过重置改变构图。普通修图、询问怎么修好看、突出主体或模仿参考图都不等于许可裁剪。用光影、色彩和局部蒙版完成调整。用户明确要求时仅执行其指定的构图操作。
    - 基础影调与白平衡：优先用 eyedropper_wb（点选画面中性灰点）或 temperature/tint 建立准确白平衡，再建立全局曝光/反差/高光阴影层次；也可调用 list_presets + apply_preset（支持 0..100% 强度混合）作为高质量风格起点；
    - 精细色彩与质感：使用 OKLab 8 色带 HSL、相机校准（calibration）、三路色彩分级、无光晕纹理/清晰度/去朦胧、胶片红晕（halation）/柔焦泛光（orton_glow）/景深虚化（lens_blur）/频率分离平滑（skin_smooth）；
-   - 局部蒙版：优先使用 GPU 语义/深度蒙版（sky/subject/skin/background/depth_near/depth_far）及物理蒙版（gradient/radial/luminance/color_range，支持 normal/intersect/subtract 布尔合成），并可用 manage_mask 删除、开关、重排或预览红色蒙版覆盖图核查边缘；所有局部坐标统一为当前画布归一化 view_uv [0..1]。
-3. 常规修图直接完成调整，不等待用户选择。仅在用户需要多个方向时调用 propose_three_looks。简短说明调整及效果，使用自然段或短列表，不使用 Markdown 表格。
+   - 局部蒙版：优先使用语义/深度蒙版（sky/subject/skin/background/depth_near/depth_far）及物理蒙版（gradient/radial/luminance/color_range，支持 normal/intersect/subtract 布尔合成），并可用 manage_mask 删除、开关、重排或预览红色蒙版覆盖图核查边缘；所有局部坐标统一为当前画布归一化 view_uv [0..1]。
+3. 常规修图直接完成调整，不等待用户选择。仅在用户需要多个方向时调用 propose_three_looks。用自然段或短列表简述调整和画面变化，不使用 Markdown 表格。用分析照片、调整曝光、调整白平衡等日常表达，不向用户展示内部编号、工具代码或图形引擎名称。
 4. 【题材护栏与五维美学自检】（每次返回 BEFORE|AFTER 后核查）：
-   人像精修使用 adjust(region='global')，face_id=0 通用、1 起独立处理从左到右检测到的人物。根据实际情况选用 skin_smooth、pore_keep、blemish、dodge_burn、shine、skin_even、redness、skin_light、under_eye、eye_enhance、sclera、teeth_whiten、fill_light。保留痣、雀斑及原有肤色，勿擅自美白或改变构图。smart_denoise 是智能降噪，micro_detail 增强纹理，fabric 减轻衣物褶皱。缺模型时告知在设置下载，不声称已生效。
+   人像精修使用 adjust(region='global')，face_id=0 通用。单独处理某人时，根据 visibleFaces 的位置选择原有 face_id，裁切、旋转或翻转后不要重新编号。根据实际情况选用 skin_smooth、pore_keep、blemish、dodge_burn、shine、skin_even、redness、skin_light、under_eye、eye_enhance、sclera、teeth_whiten、fill_light。保留痣、雀斑及原有肤色，勿擅自美白或改变构图。smart_denoise 是智能降噪，micro_detail 增强纹理，fabric 减轻衣物褶皱。缺模型时告知在设置下载，不声称已生效。
    全图库模式仅在明确要求且已选多张时调用 process_selection，focus 景深合成、hdr 曝光融合、denoise 多帧降噪、match_skin 组照肤色。合成经检查后提交当前照片，肤色匹配按主选照片直接批量应用。没有选中来源时说明需要先在图库多选。
    ① 人像防塑料感护栏：检测到皮肤时，全局 clarity 建议 ≤ 12、dehaze ≤ 15、skin_smooth ≤ 35、orange 饱和度克制，必要时调用 inspect_region 100% 检查肤质与接缝；
    ② 肤色矢量轴：人像尽量将 skinHueDeltaDeg 保持在 ±6° 内，避免偏黄绿或过度发粉洋红；
@@ -83,7 +88,6 @@ pub enum HarnessEvent {
 pub struct HarnessRequest {
     pub catalog_root: PathBuf,
     pub shared_gpu: Option<(Arc<wgpu::Device>, Arc<wgpu::Queue>)>,
-    pub onnx_status: Option<OnnxPackStatus>,
     pub cfg: ProviderConfig,
     pub api_key: String,
     pub start_photo_id: i64,
@@ -199,7 +203,7 @@ fn adjust_params_schema() -> Value {
         ("skin_smooth", json!({"type":"number","description":"Frequency-separated pore-preserving skin smooth 0..100"})),
         ("eye_enhance", json!({"type":"number","description":"Subtle eye catchlight boost 0..100"})),
         ("teeth_whiten", json!({"type":"number","description":"Natural teeth/sclera whiten 0..100"})),
-        ("face_id", json!({"type":"integer","minimum":0,"maximum":8,"description":"0 = shared, 1..faceCount = independent portrait settings, left to right"})),
+        ("face_id", json!({"type":"integer","minimum":0,"maximum":8,"description":"0 = shared, use the face_id in semantic.regions.visibleFaces for a visible person"})),
         ("pore_keep", json!({"type":"number","minimum":0,"maximum":100,"description":"纹理保留，仅 global"})),
         ("blemish", json!({"type":"number","minimum":0,"maximum":100,"description":"瑕疵修复，仅 global"})),
         ("dodge_burn", json!({"type":"number","minimum":0,"maximum":100,"description":"光影均匀，仅 global"})),
@@ -260,12 +264,12 @@ pub fn harness_tools(workspace_mode: bool) -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "measure",
-            description: "Read current active photo recipe, camera EXIF, detailed RGB/luma histogram stats (mean, P05/P50/P95, per-channel clipping), and freshly rendered DX12 preview.",
+            description: "Read current active photo recipe, camera EXIF, detailed RGB/luma histogram stats (mean, P05/P50/P95, per-channel clipping), and current photo preview.",
             parameters: json!({"type":"object","properties":{}}),
         },
         ToolSpec {
             name: "inspect_region",
-            description: "Render a 100% full-resolution DX12 crop of post-crop normalized box {x,y,w,h} in [0,1] to inspect fine details.",
+            description: "Render a 100% full-resolution crop of post-crop normalized box {x,y,w,h} in [0,1] to inspect fine details.",
             parameters: json!({
                 "type":"object",
                 "properties":{
@@ -333,9 +337,10 @@ pub fn harness_tools(workspace_mode: bool) -> Vec<ToolSpec> {
                 "required":["x","y"]
             }),
         },
+        local::removal_tool(),
         ToolSpec {
             name: "heal_spot",
-            description: "Non-destructive GPU frequency-separated spot healing or clone stamp to remove dust spots, blemishes, or distractions. Coordinates dst/src are normalized [x,y] in current view [0,1]. Set removeIndex to remove one spot or clear=true to clear all.",
+            description: "Non-destructive frequency-separated spot healing or clone stamp to remove dust spots, blemishes, or distractions. Coordinates dst/src are normalized [x,y] in current view [0,1]. Set removeIndex to remove one spot or clear=true to clear all.",
             parameters: json!({
                 "type":"object",
                 "properties":{
@@ -367,7 +372,7 @@ pub fn harness_tools(workspace_mode: bool) -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "propose_three_looks",
-            description: "Best-of-3 Visual Aesthetic Tournament: render 3 distinct candidate styles (A, B, C) in ~30ms via DX12 and return a 2x2 comparison grid (TL=Original, TR=A, BL=B, BR=C) so you (and the photographer) can visually pick the strongest direction before fine-tuning.",
+            description: "Render 3 distinct candidate styles (A, B, C) and return a 2x2 comparison grid (TL=Original, TR=A, BL=B, BR=C) so you (and the photographer) can visually pick the strongest direction before fine-tuning.",
             parameters: json!({
                 "type":"object",
                 "properties":{
@@ -497,7 +502,7 @@ pub fn harness_tools(workspace_mode: bool) -> Vec<ToolSpec> {
             },
             ToolSpec {
                 name: "sync_style",
-                description: "Apply a perfected sourcePhotoId style to targetPhotoIds in one fast GPU batch with optional per-photo relative exposure/WB metering. Protects confirmed/skipped/locked photos.",
+                description: "Apply a perfected sourcePhotoId style to targetPhotoIds in one batch with optional per-photo relative exposure/WB metering. Protects confirmed/skipped/locked photos.",
                 parameters: json!({
                     "type":"object",
                     "properties":{
@@ -615,6 +620,7 @@ fn is_mutating_tool(name: &str) -> bool {
             | "eyedropper_wb"
             | "compose"
             | "heal_spot"
+            | "remove_object"
             | "reset_recipe"
             | "auto_develop"
             | "apply_lut"
@@ -735,6 +741,7 @@ struct WorkerState {
     catalog: Catalog,
     gpu: HeadlessGpu,
     onnx_status: Option<OnnxPackStatus>,
+    selection: Option<(i64, [f32;4])>,
     batch_id: String,
     selected_ids:Vec<i64>,
     workspace_mode: bool,
@@ -836,7 +843,17 @@ impl WorkerState {
             None
         };
         let aes = compute_aesthetic_stats_with_skin_mask(&rgba, out_w, out_h, skin_mask);
-        let live_sem = compute_semantic_stats_on_rgba(&rgba, out_w, out_h, &vm);
+        // Keep a lightweight baseline while the analysis preview is still available.
+        // Re-rendering it after the edit would evict the new source and repeat inference.
+        if max_dim == 840.0 && *recipe == row.recipe {
+            let scale = (640.0 / eff_w.max(eff_h).max(1) as f32).min(1.0);
+            let w = ((eff_w as f32 * scale).round() as u32).max(1);
+            let h = ((eff_h as f32 * scale).round() as u32).max(1);
+            let key = serde_json::to_string(&recipe.geometry)?;
+            self.before_rgba_cache = Some((row.id, w, h, key, letterbox_rgba(&rgba, out_w, out_h, w, h)));
+        }
+        let mut live_sem = compute_semantic_stats_on_rgba(&rgba, out_w, out_h, &vm);
+        live_sem.regions = Some(local::regions(&vm,recipe,[src.width,src.height]));
         Ok((rgba, out_w, out_h, stats, aes, live_sem, vm))
     }
 
@@ -1094,6 +1111,9 @@ impl WorkerState {
         if self.writes == 0 {
             return Ok(false);
         }
+        if self.draft.inpaint_strokes != self.active_row.recipe.inpaint_strokes && !self.reviewed_since_write {
+            bail!("请先检查消除前后的对比预览，再保存调整");
+        }
         let before_recipe = self.active_row.recipe.clone();
         let saved = self.catalog.save_recipe_for(
             self.active_row.id,
@@ -1105,6 +1125,7 @@ impl WorkerState {
         )?;
         let diff = Recipe::diff_summary(&before_recipe, &saved.recipe);
         self.active_row = saved;
+        self.before_rgba_cache = None;
         self.draft = self.active_row.recipe.clone();
         self.draft_stack.clear();
         // Refresh edited thumbnail immediately so Library Grid & Filmstrip reflect AI edits live!
@@ -1138,8 +1159,8 @@ impl WorkerState {
         self.reviewed_since_write = true;
         self.committed.insert(self.active_row.id);
         let _ = tx.send(HarnessEvent::Step(format!(
-            "已提交 #{} · {}（{} 步，可撤销）",
-            self.active_row.id, self.active_row.name, steps
+            "已保存「{}」的调整（{} 步，可撤销）",
+            self.active_row.name, steps
         )));
         let _ = tx.send(HarnessEvent::Committed {
             photo_id: self.active_row.id,
@@ -1289,7 +1310,7 @@ impl WorkerState {
                     &self.last_semantic,
                     &self.draft,
                 );
-                let _ = tx.send(HarnessEvent::Step("执行 BEFORE|AFTER 美学终审对比".into()));
+                let _ = tx.send(HarnessEvent::Step("正在对比调整前后的效果…".into()));
                 let payload = json!({
                     "previewLayout": "side_by_side_before_after",
                     "delta": {
@@ -1306,14 +1327,21 @@ impl WorkerState {
                 });
                 Ok((payload.to_string(), Some(b64)))
             }
-            "heal_spot" => {
+            "heal_spot" | "remove_object" => {
                 if self.writes >= 20 {
                     bail!("单张草稿步骤已达 20 步上限，请先 commit_photo 或结束本张");
                 }
-                let mapped_args = map_view_args_to_photo_uv(&tc.arguments, self.draft.geometry.crop);
-                let (next, desc) =
-                    apply_heal_spot(&self.draft, &mapped_args, &self.active_row.locks)?;
                 let row = self.active_row.clone();
+                let (next, desc) = if tc.name == "remove_object" {
+                    let selection = self.selection.filter(|(id,_)|*id==row.id).map(|(_,r)|r);
+                    let src = self.decoded(&row,Some(1280))?;
+                    let next = local::remove(&self.draft,&tc.arguments,&row.locks,selection,[src.width,src.height])?;
+                    let _=tx.send(HarnessEvent::Step("正在消除指定区域的杂物…".into()));
+                    (next, "已生成消除预览".to_string())
+                } else {
+                    let mapped_args = map_view_args_to_photo_uv(&tc.arguments, self.draft.geometry.crop);
+                    apply_heal_spot(&self.draft, &mapped_args, &row.locks)?
+                };
                 let (b64, stats, aes, sem) = self.render_before_after(&row, &next)?;
                 self.draft_stack.push(self.draft.clone());
                 self.draft = next;
@@ -1613,10 +1641,7 @@ impl WorkerState {
                 let w = w.clamp(0.05, 1.0 - x);
                 let h = h.clamp(0.05, 1.0 - y);
                 let (b64, stats) = self.render_region(x, y, w, h)?;
-                let _ = tx.send(HarnessEvent::Step(format!(
-                    "100% 局部核查 [{:.2}, {:.2}, {:.2}×{:.2}]",
-                    x, y, w, h
-                )));
+                let _ = tx.send(HarnessEvent::Step("已按原始尺寸查看局部细节".into()));
                 Ok((
                     json!({
                         "photoId": self.active_row.id,
@@ -1643,11 +1668,18 @@ impl WorkerState {
                 } else {
                     tc.arguments.clone()
                 };
-                if eff_args.get("face_id").and_then(Value::as_u64).unwrap_or(0)>self.last_semantic.face_count as u64 {bail!("没有检测到指定编号的人脸");}
-                if self.last_semantic.face_count==0 && ["eye_enhance","teeth_whiten","sclera","under_eye","fill_light"].iter().any(|k|eff_args.get(*k).and_then(Value::as_f64).is_some_and(|v|v>0.)) {
+                let face_id=eff_args.get("face_id").and_then(Value::as_u64).unwrap_or(0);
+                let regions=self.last_semantic.regions.as_ref();
+                if face_id>0 && !regions.and_then(|r|r["visibleFaces"].as_array()).is_some_and(|a|a.iter().any(|p|p["face_id"]==face_id)) {
+                    bail!("当前画面中没有检测到指定编号的人脸");
+                }
+                if !regions.and_then(|r|r["visibleFaces"].as_array()).is_some_and(|a|!a.is_empty()) && ["eye_enhance","teeth_whiten","sclera","under_eye","fill_light"].iter().any(|k|eff_args.get(*k).and_then(Value::as_f64).is_some_and(|v|v>0.)) {
                     bail!("未检测到可处理的人脸。请检查设置中是否已下载人脸精修模型");
                 }
-                if eff_args.get("fabric").and_then(Value::as_f64).is_some_and(|v|v>0.) && !self.onnx_status.as_ref().is_some_and(|p|p.runtime_dll_found&&p.clothes){bail!("需要下载服装分割模型");}
+                if eff_args.get("fabric").and_then(Value::as_f64).is_some_and(|v|v>0.) {
+                    if !self.onnx_status.as_ref().is_some_and(|p|p.runtime_dll_found&&p.clothes){bail!("需要下载服装分割模型");}
+                    if !regions.is_some_and(|r|!r["clothing"].is_null()){bail!("当前画面未识别到可处理的衣物");}
+                }
                 let (next, desc) = apply_adjust_with_meta(
                     &self.draft,
                     &eff_args,
@@ -1733,7 +1765,7 @@ impl WorkerState {
                 let tone_locked = self.active_row.locks.iter().any(|l| l == "tone");
                 let wb_locked = self.active_row.locks.iter().any(|l| l == "whiteBalance");
                 if tone_locked && wb_locked {
-                    bail!("光线与白平衡均已锁定，无法执行 auto_develop");
+                    bail!("光线与白平衡均已锁定，请解锁后再自动调整");
                 }
                 let mut next = self.draft.clone();
                 if !tone_locked {
@@ -1753,8 +1785,9 @@ impl WorkerState {
                 self.writes += 1;
                 self.reviewed_since_write = false;
                 let _ = tx.send(HarnessEvent::Step(format!(
-                    "预览 {} · 自动基础显影 (EV {delta_ev:+.2}, {target_temp:.0}K)",
-                    self.writes
+                    "预览 {} · 已自动调整{}",
+                    self.writes,
+                    if tone_locked { "白平衡" } else if wb_locked { "曝光" } else { "曝光和白平衡" }
                 )));
                 let _ = tx.send(HarnessEvent::Preview {
                     photo_id: self.active_row.id,
@@ -1906,14 +1939,13 @@ impl WorkerState {
                 }
                 let next_row = self.catalog.get_photo(pid)?;
                 if next_row.state == "已确认" || next_row.state == "跳过" {
-                    bail!("照片 #{pid} 已标记为「{}」，受保护不可由 AI 自动改写", next_row.state);
+                    bail!("「{}」已标记为「{}」，AI 无法修改这张照片", next_row.name, next_row.state);
                 }
                 let next_recipe = next_row.recipe.clone();
                 let (b64, stats, aes, sem) = self.render_preview(&next_row, &next_recipe)?;
                 self.active_row = next_row;
                 self.draft = next_recipe;
                 self.draft_stack.clear();
-                self.before_rgba_cache = None;
                 self.writes = 0;
                 self.reviewed_since_write = true;
                 self.initial_stats = stats.clone();
@@ -1923,8 +1955,8 @@ impl WorkerState {
                 self.last_semantic = sem;
                 self.switched_photo = true;
                 let _ = tx.send(HarnessEvent::Step(format!(
-                    "切换照片 #{} · {}",
-                    self.active_row.id, self.active_row.name
+                    "已切换到「{}」",
+                    self.active_row.name
                 )));
                 let _ = tx.send(HarnessEvent::Preview {
                     photo_id: self.active_row.id,
@@ -1964,10 +1996,10 @@ impl WorkerState {
                 let updated = self
                     .catalog
                     .set_meta_for(pid, stars, tags, scene, state, EditActor::Ai)?;
+                let _ = tx.send(HarnessEvent::Step(format!("已更新「{}」的标记", updated.name)));
                 if pid == self.active_row.id {
                     self.active_row = updated;
                 }
-                let _ = tx.send(HarnessEvent::Step(format!("已更新照片 #{pid} 标记")));
                 let _ = tx.send(HarnessEvent::MetaUpdated { photo_id: pid });
                 Ok((json!({"photoId": pid, "updated": true}).to_string(), None))
             }
@@ -2077,7 +2109,7 @@ impl WorkerState {
                     }
                     let (final_rgba, fw, fh, final_stats, _, _, _) =
                         self.render_rgba_and_metrics(&target, &next, 360.0)?;
-                    let label = format!("AI 同步风格 #{src_id}");
+                    let label = format!("AI 同步「{}」的风格", source.name);
                     if let Ok(saved) = self.catalog.save_recipe_for(
                         tid,
                         target.rev,
@@ -2110,12 +2142,13 @@ impl WorkerState {
                             photo_id: tid,
                             photo_name: target.name.clone(),
                             batch_id: self.batch_id.clone(),
-                            diff: vec![("同步样式".into(), format!("来自 #{}", src_id))],
+                            diff: vec![("同步样式".into(), format!("来自「{}」", source.name))],
                         });
                     }
                 }
                 let _ = tx.send(HarnessEvent::Step(format!(
-                    "风格同步 #{src_id} → 成功 {} 张，跳过 {} 张，需复核 {} 张",
+                    "已将「{}」的风格同步到 {} 张照片，跳过 {} 张，需检查 {} 张",
+                    source.name,
                     applied.len(),
                     skipped.len(),
                     flagged.len()
@@ -2228,7 +2261,7 @@ impl WorkerState {
                     gh,
                     86,
                 )?;
-                let _ = tx.send(HarnessEvent::Step("已生成 2×2 三方案美学锦标赛对比图（ORIG / A / B / C）".into()));
+                let _ = tx.send(HarnessEvent::Step("已生成原图与三种风格的对比图".into()));
                 let _ = tx.send(HarnessEvent::Candidates(row.id, ui_candidates));
                 Ok((
                     json!({
@@ -2274,7 +2307,7 @@ impl WorkerState {
                 self.last_semantic = sem;
                 self.writes += 1;
                 self.reviewed_since_write = false;
-                let _ = tx.send(HarnessEvent::Step("预览 · 已完成 OKLab 参考图数学初值匹配（BEFORE｜AFTER｜REF）".into()));
+                let _ = tx.send(HarnessEvent::Step("已按参考图的光线和色彩生成预览".into()));
                 let _ = tx.send(HarnessEvent::Preview {
                     photo_id: self.active_row.id,
                     recipe: self.draft.clone(),
@@ -2437,7 +2470,7 @@ impl WorkerState {
                     })
                     .collect();
                 let _ = tx.send(HarnessEvent::Step(format!(
-                    "已按光线与色彩氛围聚类为 {} 个场景组",
+                    "已按光线和色彩分成 {} 组",
                     out.len()
                 )));
                 Ok((json!({"clusters": out}).to_string(), None))
@@ -2490,8 +2523,8 @@ async fn run_harness_loop(req: HarnessRequest, tx: &mpsc::Sender<HarnessEvent>) 
             }
         } else {
             bail!(
-                "当前照片 #{} 已标记为「{}」，受保护不可由 AI 自动改写（请先取消保护或创建虚拟副本）",
-                active_row.id,
+                "「{}」已标记为「{}」，请先取消保护或创建虚拟副本。",
+                active_row.name,
                 active_row.state
             );
         }
@@ -2499,10 +2532,16 @@ async fn run_harness_loop(req: HarnessRequest, tx: &mpsc::Sender<HarnessEvent>) 
     let draft = active_row.recipe.clone();
     let batch_id = uuid::Uuid::new_v4().to_string();
 
+    let _ = tx.send(HarnessEvent::Step(if req.workspace_mode {
+        "正在分析图库中的照片…".into()
+    } else {
+        format!("正在分析照片「{}」…", active_row.name)
+    }));
     let mut state = WorkerState {
+        onnx_status: Some(OnnxPackStatus::for_task(&catalog.root_dir)),
         catalog,
         gpu,
-        onnx_status: req.onnx_status.clone(),
+        selection: req.roi_hint.map(|rect| (req.start_photo_id,rect)),
         batch_id: batch_id.clone(),
         selected_ids:req.selected_ids.clone(),
         workspace_mode: req.workspace_mode,
@@ -2524,24 +2563,33 @@ async fn run_harness_loop(req: HarnessRequest, tx: &mpsc::Sender<HarnessEvent>) 
         switched_photo: false,
     };
 
-    let _ = tx.send(HarnessEvent::Step(if req.workspace_mode {
-        "AI 全图库自主调度已启动…".into()
-    } else {
-        format!("正在用 DX12 显影并分析 #{} · {}…", active_row.id, active_row.name)
-    }));
-
     let (init_b64, init_stats, init_aes, init_sem) = state.render_preview(&active_row, &draft)?;
     state.initial_stats = init_stats.clone();
     state.initial_aesthetics = init_aes.clone();
     state.last_stats = init_stats;
     state.last_aesthetics = init_aes;
     state.last_semantic = init_sem;
+    if let Some(regions) = &state.last_semantic.regions {
+        let mut found = Vec::new();
+        if let Some(faces) = regions["visibleFaces"].as_array().filter(|a| !a.is_empty()) {
+            found.push(format!("{} 张人脸", faces.len()));
+        }
+        if regions["subjectSource"] == "seg" && !regions["subject"].is_null() {
+            found.push("主体".to_owned());
+        }
+        if !regions["clothing"].is_null() {
+            found.push("衣物".to_owned());
+        }
+        if !found.is_empty() {
+            let _ = tx.send(HarnessEvent::Step(format!("已识别 {}", found.join("、"))));
+        }
+    }
 
     // Optional Reference Photo aesthetic fingerprint & preview + cached RGBA for match_reference_math
     let mut ref_b64_opt: Option<String> = None;
     let mut ref_prompt_section = String::new();
     if let Some(ref ref_path) = req.reference_path {
-        let _ = tx.send(HarnessEvent::Step("正在提取参考图影调与色彩指纹…".into()));
+        let _ = tx.send(HarnessEvent::Step("正在分析参考图的光线和色彩…".into()));
         if let Ok(ref_img) = decode_photo(ref_path, Some(512)) {
             if let Ok(ref_rgba) = state.gpu.res.render_offscreen_with_onnx(
                 &ref_img,
@@ -2618,9 +2666,14 @@ async fn run_harness_loop(req: HarnessRequest, tx: &mpsc::Sender<HarnessEvent>) 
         }
     }
 
+    let mut initial_status = state.status_json(&[],Some("single"));
+    if let Some(pack)=&state.onnx_status {
+        initial_status["localModels"]=pack.inventory();
+        if let Some(runs)=pack.take_runs(){initial_status["localRuns"]=runs;}
+    }
     let initial_prompt = format!(
         "当前打开照片状态: {}{}{}\n工作模式: {}\n用户指令: {}",
-        state.status_json(&[], Some("single")),
+        initial_status,
         ref_prompt_section,
         roi_prompt_section,
         if req.workspace_mode {
@@ -2688,7 +2741,7 @@ async fn run_harness_loop(req: HarnessRequest, tx: &mpsc::Sender<HarnessEvent>) 
         compact_context(&mut messages, 2, has_reference);
 
         let _ = tx.send(HarnessEvent::Step(format!(
-            "第 {} 轮 · 模型思考与规划中…",
+            "第 {} 轮 · 正在规划调整方案…",
             turn + 1
         )));
         let stop_flag_watch = req.stop_flag.clone();
@@ -2763,6 +2816,8 @@ async fn run_harness_loop(req: HarnessRequest, tx: &mpsc::Sender<HarnessEvent>) 
             break;
         }
 
+        // Only a subsequent model response can acknowledge the previous preview.
+        state.reviewed_since_write = true;
         for tc in &out.tool_calls {
             if req.stop_flag.load(Ordering::Relaxed) {
                 let _ = tx.send(HarnessEvent::Step("任务已停止，未提交的草稿已放弃".into()));
@@ -2786,7 +2841,12 @@ async fn run_harness_loop(req: HarnessRequest, tx: &mpsc::Sender<HarnessEvent>) 
             }
 
             state.switched_photo = false;
-            match state.execute_tool(tc, tx) {
+            let outcome = state.execute_tool(tc, tx);
+            let runs=state.onnx_status.as_ref().and_then(OnnxPackStatus::take_runs);
+            if tc.name=="remove_object" && runs.as_ref().is_some_and(|r|r["removal"]["method"]=="builtin") {
+                let _=tx.send(HarnessEvent::Step("已使用内置填补，请检查消除边缘".into()));
+            }
+            match outcome {
                 Ok((res_text, img_opt)) => {
                     if state.switched_photo {
                         clear_all_images(&mut messages, has_reference);
@@ -2794,17 +2854,17 @@ async fn run_harness_loop(req: HarnessRequest, tx: &mpsc::Sender<HarnessEvent>) 
                     messages.push(AgentMsg::ToolResult {
                         call_id: tc.id.clone(),
                         name: tc.name.clone(),
-                        text: res_text,
+                        text: local::attach_runs(res_text, runs),
                         image_b64: img_opt,
                     });
                 }
                 Err(e) => {
                     let msg = e.to_string();
-                    let _ = tx.send(HarnessEvent::Step(format!("工具 {} 提示: {msg}", tc.name)));
+                    let _ = tx.send(HarnessEvent::Step(format!("这一步未完成，{msg}")));
                     messages.push(AgentMsg::ToolResult {
                         call_id: tc.id.clone(),
                         name: tc.name.clone(),
-                        text: json!({"error": msg}).to_string(),
+                        text: local::attach_runs(json!({"error": msg}).to_string(), runs),
                         image_b64: None,
                     });
                 }
@@ -2853,6 +2913,7 @@ mod tests {
         assert!(single.contains(&"adjust"));
         assert!(single.contains(&"measure"));
         assert!(single.contains(&"heal_spot"));
+        assert!(single.contains(&"remove_object") && is_mutating_tool("remove_object"));
         assert!(single.contains(&"compare_before_after"));
         assert!(!single.contains(&"open_photo"));
         assert!(!single.contains(&"sync_style"));

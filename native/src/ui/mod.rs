@@ -31,7 +31,7 @@ use crate::ui::icons::{
 };
 use crate::vision::{
     analyze_photo_culling, apply_inpaint_regions_with_onnx, compute_vision_maps_oriented,
-    compute_visual_embedding, onnx_active_provider, onnx_last_error, score_semantic_query,
+    compute_visual_embedding, onnx_last_error, score_semantic_query,
     solve_reference_recipe, OnnxPackStatus, SemanticRegionStats, VisionMaps,
 };
 use egui::{
@@ -112,9 +112,14 @@ struct LibraryFilter {
     desc: bool,
 }
 
+fn source_changed(a: &Recipe, b: &Recipe) -> bool {
+    a.stack != b.stack || a.inpaint_strokes != b.inpaint_strokes ||
+        (a.geometry.turn, a.geometry.flip_h, a.geometry.flip_v) !=
+        (b.geometry.turn, b.geometry.flip_h, b.geometry.flip_v)
+}
+
 pub struct PortraitApp {
     pub catalog: Catalog,
-    pub gpu_backend: String,
     pub shared_gpu: (Arc<wgpu::Device>, Arc<wgpu::Queue>),
     pub viewport_is_srgb: bool,
     pub view: ViewMode,
@@ -377,7 +382,6 @@ fn open_in_explorer(path: &Path) {
 impl PortraitApp {
     pub fn try_new(
         _cc: &eframe::CreationContext<'_>,
-        gpu_backend: String,
         shared_gpu: (Arc<wgpu::Device>, Arc<wgpu::Queue>),
         viewport_is_srgb: bool,
     ) -> anyhow::Result<Self> {
@@ -439,7 +443,6 @@ impl PortraitApp {
 
         let mut app = Self {
             catalog,
-            gpu_backend,
             shared_gpu,
             viewport_is_srgb,
             view: ViewMode::Library,
@@ -964,7 +967,7 @@ impl PortraitApp {
                     tid,
                     target.rev,
                     &next,
-                    &format!("批量同步样式 #{}", src_row.id),
+                    &format!("同步「{}」的风格", src_row.name),
                     Some(&batch_id),
                 )
                 .is_ok()
@@ -1114,7 +1117,7 @@ impl PortraitApp {
 
     fn clear_ai_preview(&mut self, frame: &eframe::Frame) {
         if let Some((id, recipe)) = self.ai_preview_overlay.take() {
-            if self.active_id == Some(id) && self.draft.stack != recipe.stack {
+            if self.active_id == Some(id) && source_changed(&self.draft, &recipe) {
                 self.reupload_inpainted_async(frame);
             }
         }
@@ -1131,15 +1134,17 @@ impl PortraitApp {
         let (Some(pid), Some(base)) = (self.active_id, self.active_decoded.clone()) else {
             return;
         };
-        let turn = self.draft.geometry.turn;
-        let flip_h = self.draft.geometry.flip_h;
-        let flip_v = self.draft.geometry.flip_v;
+        let current = self.ai_preview_overlay.as_ref().filter(|(id,_)|*id==pid).map(|(_,r)|r).unwrap_or(&self.draft);
+        let turn = current.geometry.turn;
+        let flip_h = current.geometry.flip_h;
+        let flip_v = current.geometry.flip_v;
+        let plan = current.stack.clone();
+        let strokes = current.inpaint_strokes.clone();
         if let Some(old)=self.vision_cancel.take(){old.store(true,Ordering::Relaxed);}
-        let plan=self.ai_preview_overlay.as_ref().filter(|(id,_)|*id==pid).map(|(_,r)|r).unwrap_or(&self.draft).stack.clone();
         let onnx=self.preview_models();
         self.develop.requested_maps=onnx.map_bits();
         let has_onnx_vision = self.develop.requested_maps!=0;
-        if self.draft.inpaint_strokes.is_empty() && !has_onnx_vision && plan.is_none() {
+        if strokes.is_empty() && !has_onnx_vision && plan.is_none() {
             let vm = compute_vision_maps_oriented(&base, None, turn, flip_h, flip_v);
             self.upload_active_with_vision(frame, pid, &base, Some(&vm));
             self.inpaint_busy = false;
@@ -1147,13 +1152,12 @@ impl PortraitApp {
             return;
         }
         // Upload fast heuristic preview immediately so canvas never stays blank while ONNX/inpaint runs
-        if self.draft.inpaint_strokes.is_empty() {
+        if strokes.is_empty() {
             let fast_vm = compute_vision_maps_oriented(&base, None, turn, flip_h, flip_v);
             self.upload_active_with_vision(frame, pid, &base, Some(&fast_vm));
         }
         self.inpaint_seq = self.inpaint_seq.wrapping_add(1);
         let seq = self.inpaint_seq;
-        let strokes = self.draft.inpaint_strokes.clone();
         let (tx, rx) = mpsc::channel();
         self.inpaint_rx = Some(rx);
         self.inpaint_busy = true;
@@ -2034,7 +2038,6 @@ impl PortraitApp {
         let rx = spawn_harness(HarnessRequest {
             catalog_root: self.catalog.root_dir.clone(),
             shared_gpu: Some(self.shared_gpu.clone()),
-            onnx_status: Some(self.onnx_status.clone()),
             cfg: self.provider_cfg.clone(),
             api_key: key,
             start_photo_id: pid,
@@ -2311,7 +2314,8 @@ impl PortraitApp {
                 }
                 HarnessEvent::Preview { photo_id, recipe } => {
                     // Isolated preview overlay: never overwrites user self.draft or hijacks navigation!
-                    let change_source=self.ai_preview_overlay.as_ref().filter(|(id,_)|*id==photo_id).map(|(_,r)|&r.stack).unwrap_or(&self.draft.stack)!=&recipe.stack;
+                    let previous = self.ai_preview_overlay.as_ref().filter(|(id,_)|*id==photo_id).map(|(_,r)|r).unwrap_or(&self.draft);
+                    let change_source = source_changed(previous, &recipe);
                     self.ai_preview_overlay = Some((photo_id, recipe));
                     if change_source && self.active_id==Some(photo_id) {self.reupload_inpainted_async(frame);}
                     if self.active_id == Some(photo_id) && !self.draft_dirty {

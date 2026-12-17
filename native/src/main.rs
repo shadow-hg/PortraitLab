@@ -162,6 +162,7 @@ fn show_fatal_error(msg: &str) {
 }
 
 fn main() -> eframe::Result<()> {
+    const GRAPHICS_ERROR: &str = "无法打开修图界面。请更新显卡驱动后重试。";
     // Prefer DirectX 12 on Windows with safe Vulkan fallback instead of hard-crashing.
     let wgpu_options = egui_wgpu::WgpuConfiguration {
         wgpu_setup: egui_wgpu::WgpuSetup::CreateNew(egui_wgpu::WgpuSetupCreateNew {
@@ -197,30 +198,26 @@ fn main() -> eframe::Result<()> {
             load_cjk_fonts(&cc.egui_ctx);
             apply_darkroom_theme(&cc.egui_ctx);
             let Some(rs) = cc.wgpu_render_state.as_ref() else {
-                let msg = "无法初始化 DirectX 12 / Vulkan GPU 渲染器，请更新显卡驱动后重试。";
-                show_fatal_error(msg);
-                return Err(msg.into());
+                return Err(GRAPHICS_ERROR.into());
             };
-            let info = rs.adapter.get_info();
-            let backend = format!("{} · {:?}", info.name, info.backend);
             let dev = Arc::new(rs.device.clone());
             let q = Arc::new(rs.queue.clone());
             let viewport_is_srgb = rs.target_format.is_srgb();
             let gpu_res = GpuPhotoResources::new(dev.clone(), q.clone(), rs.target_format);
             rs.renderer.write().callback_resources.insert(gpu_res);
-            match ui::PortraitApp::try_new(cc, backend, (dev, q), viewport_is_srgb) {
+            match ui::PortraitApp::try_new(cc, (dev, q), viewport_is_srgb) {
                 Ok(app) => Ok(Box::new(app)),
-                Err(e) => {
-                    let msg = format!("无法初始化本地图库：{e}");
-                    show_fatal_error(&msg);
-                    Err(msg.into())
-                }
+                Err(e) => Err(format!("无法打开本地图库。{e}").into()),
             }
         }),
     );
     vision::shutdown_models();
     if let Err(ref e) = res {
-        show_fatal_error(&format!("应用运行异常：{e}"));
+        match e {
+            eframe::Error::Wgpu(_) => show_fatal_error(GRAPHICS_ERROR),
+            eframe::Error::AppCreation(cause) => show_fatal_error(&cause.to_string()),
+            _ => show_fatal_error(&format!("无法打开应用窗口。{e}")),
+        }
     }
     res
 }

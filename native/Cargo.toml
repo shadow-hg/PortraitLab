@@ -1,8 +1,8 @@
 [package]
 name = "portraitlab-native"
-version = "0.22.0"
+version = "0.23.0"
 edition = "2021"
-description = "PortraitLab Native Windows Photo Editor (DirectX 12 + Autonomous AI Harness)"
+description = "PortraitLab photo editor for Windows with AI-assisted editing"
 
 [[bin]]
 name = "PortraitLab"

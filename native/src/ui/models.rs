@@ -146,13 +146,10 @@ impl PortraitApp {
         if self.model_scan.is_some() {
             ui.small("正在扫描本地目录…");
         } else if ready {
-            ui.small(format!(
-                "ONNX 运行库已就绪 · {} · {}",
-                onnx_active_provider(),
-                self.gpu_backend
-            ));
+            let installed = (0..BUNDLES.len()).filter(|&i| self.onnx_status.installed(i)).count();
+            ui.small(format!("已安装 {installed} / {} 个模型包", BUNDLES.len()));
         } else {
-            ui.small("首次下载将自动安装 ONNX 运行库（12.7 MB）。无需 Python 或密钥。");
+            ui.small("首次下载会自动安装运行所需的组件（12.7 MB）。");
         }
         ui.horizontal_wrapped(|ui| {
             ui.label("空闲卸载");
@@ -178,7 +175,7 @@ impl PortraitApp {
                     .set_setting("model_idle_secs", &seconds.to_string());
             }
             ui.small(active.as_ref().map_or_else(
-                || "正在推理或释放".into(),
+                || "正在处理".into(),
                 |a| format!("内存中 {} 个", a.len()),
             ));
             if ui
@@ -186,7 +183,7 @@ impl PortraitApp {
                     active.as_ref().is_none_or(|a| !a.is_empty()),
                     egui::Button::new("立即卸载"),
                 )
-                .on_hover_text("释放内存，保留本地文件。进行中的推理完成后释放。")
+                .on_hover_text("释放内存，保留本地文件。正在使用的模型会在处理完成后释放。")
                 .clicked()
             {
                 crate::vision::release_models();
@@ -289,7 +286,8 @@ impl PortraitApp {
         }
         ui.small("内置 · 多尺度磨皮、光影均匀、去油光、降噪、纹理、HDR、景深与多帧合成，无需单独下载。五官和衣物定位使用上方模型。");
         if let Some(error) = onnx_last_error() {
-            ui.colored_label(ERR, format!("最近推理告警：{error}"));
+            ui.colored_label(ERR, "部分本地模型运行失败，请检查模型文件或重新扫描。");
+            ui.collapsing("查看错误详情", |ui| { ui.small(error); });
         }
     }
 }

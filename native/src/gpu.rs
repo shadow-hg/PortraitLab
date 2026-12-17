@@ -1465,7 +1465,7 @@ impl GpuPhotoResources {
         viewport_format: wgpu::TextureFormat,
     ) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("PortraitLab Photo Shader (DX12 WGSL Multi-Pass)"),
+            label: Some("PortraitLab Photo Shader"),
             source: wgpu::ShaderSource::Wgsl(PHOTO_SHADER_WGSL.into()),
         });
         let blur_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -2383,8 +2383,8 @@ impl GpuPhotoResources {
         });
         self.device.poll(wgpu::Maintain::Wait);
         rx.recv()
-            .context("GPU 回读通道关闭")?
-            .context("GPU 纹理映射失败")?;
+            .context("照片处理已中断，请重试")?
+            .context("无法读取处理后的照片，请重试")?;
 
         let mapped = slice.get_mapped_range();
         let mut rgba = Vec::with_capacity((unpadded_row * out_h) as usize);
@@ -2805,8 +2805,8 @@ impl GpuPhotoResources {
         });
         self.device.poll(wgpu::Maintain::Wait);
         rx.recv()
-            .context("GPU 16-bit 回读通道关闭")?
-            .context("GPU 16-bit 纹理映射失败")?;
+            .context("16 位照片导出已中断，请重试")?
+            .context("无法读取处理后的 16 位照片，请重试")?;
 
         let mapped = slice.get_mapped_range();
         let mut out_u16 = Vec::with_capacity((out_w as usize) * (out_h as usize) * 4);
@@ -2887,7 +2887,7 @@ impl GpuPhotoResources {
 }
 
 struct CachedOffscreenSrc {
-    key: (i64, u32, u32, u8, bool, bool, usize, Option<crate::stack::Plan>,u8),
+    key: (i64, u32, u32, u8, bool, bool, Vec<crate::recipe::BrushStroke>, Option<crate::stack::Plan>,u8),
     _src_tex: wgpu::Texture,
     src_view: wgpu::TextureView,
     _blur_tex: wgpu::Texture,
@@ -2931,15 +2931,15 @@ impl HeadlessGpu {
                 force_fallback_adapter: false,
             }))
         })
-        .ok_or_else(|| anyhow::anyhow!("找不到支持 DX12/Vulkan 的 GPU 适配器"))?;
+        .ok_or_else(|| anyhow::anyhow!("无法处理照片，请检查显卡驱动是否已正确安装"))?;
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
-                label: Some("PortraitLab Headless DX12 Device"),
+                label: Some("PortraitLab Image Processing"),
                 ..Default::default()
             },
             None,
         ))
-        .context("无法创建 DX12 GPU 设备")?;
+        .context("无法开始处理照片，请更新显卡驱动后重试")?;
         Ok(Self {
             res: GpuPhotoResources::new(
                 Arc::new(device),
@@ -2974,7 +2974,7 @@ impl HeadlessGpu {
             recipe.geometry.turn % 4,
             recipe.geometry.flip_h,
             recipe.geometry.flip_v,
-            recipe.inpaint_strokes.len(),
+            recipe.inpaint_strokes.clone(),
             recipe.stack.clone(),
             maps.as_ref().map_or(0,OnnxPackStatus::map_bits),
         );
@@ -3106,6 +3106,7 @@ mod tests {
         let mut bm = MaskLayer::default();
         bm.kind = MaskKind::Brush;
         bm.strokes.push(BrushStroke {
+            filled: false,
             points: vec![[0.5, 0.5]],
             radius: 0.2,
             erase: false,

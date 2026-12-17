@@ -970,6 +970,7 @@ fn show_viewport(
                                 let puv = pos_to_puv(pos);
                                 if let Some(layer) = app.draft.layers.get_mut(idx) {
                                     layer.strokes.push(BrushStroke {
+                                        filled: false,
                                         points: vec![puv],
                                         radius: app.brush_radius,
                                         erase: app.brush_erase,
@@ -1136,6 +1137,7 @@ fn show_viewport(
                                 app.inpaint_preview_pts.clear();
                                 app.inpaint_preview_pts.push(vuv);
                                 app.draft.inpaint_strokes.push(BrushStroke {
+                                    filled: false,
                                     points: vec![suv],
                                     radius: src_radius,
                                     erase: false,
@@ -4737,31 +4739,22 @@ fn show_chat_panel(
                         }
 
                         // Collapsed Live Reasoning Steps (expandable on demand instead of log spam!)
-                        if !app.ai_step_log.is_empty() {
-                            let latest = app.ai_step_log.last().cloned().unwrap_or_default();
-                            let short = truncate_to_width(
-                                ui.painter(),
-                                &latest,
-                                FontId::proportional(FONT_XS),
-                                inner_w - 72.0,
-                            );
+                        if let Some(latest) = app.ai_step_log.last() {
                             ui.horizontal(|ui| {
-                                if ghost_button(
-                                    ui,
-                                    None,
-                                    &format!(
-                                        "{} 步骤 ({})",
-                                        if app.ai_steps_expanded { "▾" } else { "▸" },
-                                        app.ai_step_log.len()
-                                    ),
-                                    false,
-                                )
-                                .clicked()
-                                {
+                                let action = if app.ai_steps_expanded { "收起" } else { "展开" };
+                                let label = format!("{action}步骤 ({})", app.ai_step_log.len());
+                                if ghost_button(ui, None, &label, false).clicked() {
                                     app.ai_steps_expanded = !app.ai_steps_expanded;
                                 }
                                 if !app.ai_steps_expanded {
-                                    ui.label(egui::RichText::new(short).size(FONT_XS).color(MUTED));
+                                    let short = truncate_to_width(
+                                        ui.painter(),
+                                        latest,
+                                        FontId::proportional(FONT_XS),
+                                        ui.available_width(),
+                                    );
+                                    ui.label(egui::RichText::new(short).size(FONT_XS).color(MUTED))
+                                        .on_hover_text(latest);
                                 }
                             });
                             if app.ai_steps_expanded {

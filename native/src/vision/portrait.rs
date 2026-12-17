@@ -65,16 +65,20 @@ fn run<T>(
     n: usize,
     decode: impl FnOnce(&ort::session::SessionOutputs<'_>) -> Result<T>,
 ) -> Result<T> {
-    let dll = pack
-        .resolve_dll_path()
-        .ok_or_else(|| anyhow::anyhow!("尚未安装推理运行库"))?;
-    let path=pack.models_dir.join(name);
-    let mut inference=lifecycle::enter(&path).map_err(anyhow::Error::msg)?;
-    let session = OnnxPackStatus::ensure_session(&mut inference.guard, &dll, &path)
-        .map_err(anyhow::Error::msg)?;
-    let input = ort::value::Tensor::<f32>::from_array(([1, 3, n, n], image))?;
-    let output = session.run(ort::inputs![input])?;
-    decode(&output)
+    let result = (|| {
+        let dll = pack
+            .resolve_dll_path()
+            .ok_or_else(|| anyhow::anyhow!("尚未安装推理运行库"))?;
+        let path=pack.models_dir.join(name);
+        let mut inference=lifecycle::enter(&path).map_err(anyhow::Error::msg)?;
+        let session = OnnxPackStatus::ensure_session(&mut inference.guard, &dll, &path)
+            .map_err(anyhow::Error::msg)?;
+        let input = ort::value::Tensor::<f32>::from_array(([1, 3, n, n], image))?;
+        let output = session.run(ort::inputs![input])?;
+        decode(&output)
+    })();
+    pack.record_run(name, result.is_ok());
+    result
 }
 
 fn detect(src: &DecodedImage, pack: &OnnxPackStatus, gain: f32) -> Result<Vec<Face>> {
@@ -213,21 +217,39 @@ pub(super) fn refine(
     gain: f32,
 ) -> Result<()> {
     let (sw, sh) = (src.width as f32, src.height as f32);
+    // A failed clothing model must not discard successfully parsed faces (or vice versa).
+    let mut failure = None;
     let mut people = Vec::new();
     if pack.portrait {
-        for f in detect(src, pack, gain)? {
-            let rect = f.square();
-            let labels = parse(src, pack, rect, gain, false)?;
-            people.push((f, rect, labels));
+        let detected = detect(src, pack, gain).and_then(|faces| {
+            for f in faces {
+                let rect = f.square();
+                let labels = parse(src, pack, rect, gain, false)?;
+                people.push((f, rect, labels));
+            }
+            Ok(())
+        });
+        if let Err(err) = detected {
+            people.clear();
+            failure = Some(err);
+        } else {
+            vm.face_bounds = people.iter().map(|(f, _, _)| {
+                [f.x / sw, f.y / sh, (f.x + f.w) / sw, (f.y + f.h) / sh]
+            }).collect();
+            vm.stats.face_count = people.len() as u8;
+            vm.stats.parsed = true;
         }
-        vm.stats.face_count = people.len() as u8;
-        vm.stats.parsed = true;
     }
     let clothes = if pack.clothes {
-        Some(parse(src, pack, [0., 0., sw, sh], gain, true)?)
-    } else {
-        None
-    };
+        match parse(src, pack, [0., 0., sw, sh], gain, true) {
+            Ok(labels) => Some(labels),
+            Err(err) => { failure = Some(err); None }
+        }
+    } else { None };
+    vm.clothes_parsed = clothes.is_some();
+    if !vm.stats.parsed && !vm.clothes_parsed {
+        return failure.map_or(Ok(()),Err);
+    }
     let scale = (1280. / sw.max(sh)).min(1.);
     let (w, h) = (
         ((sw * scale).round() as usize).max(1),
@@ -257,7 +279,7 @@ pub(super) fn refine(
             if matches!(body, 4..=7 | 17) {
                 tone[j] = 255;
             }
-            if !pack.portrait {
+            if !vm.stats.parsed {
                 continue;
             }
             let (px, py) = (u * sw, v * sh);
@@ -310,7 +332,7 @@ pub(super) fn refine(
             }
         }
     }
-    if pack.portrait {
+    if vm.stats.parsed {
         let mut avg = [0.0; 5];
         for t in &totals {
             for k in 0..5 {
@@ -332,7 +354,7 @@ pub(super) fn refine(
     }
     // Feather inward, leaving protected lips, brows, glasses and hair unmodified.
     for (plane, c) in [(&mut sem, 2), (&mut tone, 0)] {
-        if c == 2 && !pack.portrait {
+        if c == 2 && !vm.stats.parsed {
             continue;
         }
         let values: Vec<f32> = plane.chunks_exact(4).map(|pixel| pixel[c] as f32).collect();
@@ -348,5 +370,5 @@ pub(super) fn refine(
     vm.rgba = sem;
     vm.features = features;
     vm.tone = tone;
-    Ok(())
+    failure.map_or(Ok(()),Err)
 }

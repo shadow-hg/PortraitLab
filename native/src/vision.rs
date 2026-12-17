@@ -1,5 +1,6 @@
 mod portrait;
 mod lifecycle;
+mod report;
 pub use lifecycle::{idle_seconds, set_idle_seconds, resident_models, release_models, shutdown_models};
 use crate::image_io::{
     compute_aesthetic_stats, compute_histogram, linear_to_srgb, rasterize_brush_mask, srgb_to_linear,
@@ -14,26 +15,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 /// Lazily initialized environment. All model calls use the same guarded session store.
+#[derive(Default)]
 struct OnnxSessionCache {
     env: Option<ort::environment::Environment>,
     dll_path: Option<PathBuf>,
     sessions: HashMap<PathBuf, lifecycle::Entry>,
     watching: bool,
     last_error: Option<String>,
-    active_provider: String,
-}
-
-impl Default for OnnxSessionCache {
-    fn default() -> Self {
-        Self {
-            env: None,
-            dll_path: None,
-            sessions: HashMap::new(),
-            watching: false,
-            last_error: None,
-            active_provider: "内置视觉引擎".into(),
-        }
-    }
 }
 
 fn onnx_cache() -> &'static Mutex<OnnxSessionCache> {
@@ -46,14 +34,6 @@ pub fn onnx_last_error() -> Option<String> {
         .try_lock()
         .ok()
         .and_then(|c| c.last_error.clone())
-}
-
-pub fn onnx_active_provider() -> String {
-    onnx_cache()
-        .try_lock()
-        .ok()
-        .map(|c| c.active_provider.clone())
-        .unwrap_or_else(|| "内置视觉引擎".into())
 }
 
 /// Status of optional local ONNX Runtime + DirectML neural vision model pack.
@@ -69,6 +49,7 @@ pub struct OnnxPackStatus {
     pub lama_model: bool,
     pub warnings: Vec<String>,
     pub custom: Vec<String>,
+    pub(crate) runs: Option<report::RunLog>,
 }
 
 fn bilinear_resize_rgb(src: &[[f32; 3]], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<[f32; 3]> {
@@ -173,7 +154,10 @@ impl OnnxPackStatus {
         }
         pack.portrait &= portrait;
         pack.clothes &= fx.fabric>0. || (pack.portrait && recipe.portrait_modified());
-        pack.seg_model &= subject;
+        // AI previews inspect the scene once and reuse its masks across edits.
+        let inspect = analyze_faces && self.runs.is_some();
+        pack.clothes |= inspect && self.clothes;
+        pack.seg_model &= subject || inspect;
         pack.depth_model &= depth;
         pack
     }
@@ -259,7 +243,6 @@ impl OnnxPackStatus {
                 .map_err(|e| format!("初始化 ONNX Runtime 环境失败: {e}"))?;
             cache.env = Some(env);
             cache.dll_path = Some(dll_path.to_path_buf());
-            cache.active_provider = if dml {"DirectML 优先"}else{"ONNX Runtime · CPU"}.into();
         }
         if !cache.sessions.contains_key(model_path) {
             let env = cache
@@ -296,63 +279,67 @@ impl OnnxPackStatus {
         if !self.runtime_dll_found {
             return None;
         }
-        let model_path = self.models_dir.join(model_file);
-        if !model_path.exists() {
-            return None;
-        }
-        let dll_path = self.resolve_dll_path()?;
-        let mut inference=lifecycle::enter(&model_path).ok()?;
-        let cache=&mut *inference.guard;
-        let res: Result<Vec<f32>, String> = (|| {
-            let session = Self::ensure_session(cache, &dll_path, &model_path)?;
-            let (in_h, in_w) = infer_model_hw(session, h, w, multiple);
-            let resized = bilinear_resize_rgb(rgb_srgb, w, h, in_w, in_h);
-            let plane = in_w * in_h;
-            let mut chw = vec![0.0f32; 3 * plane];
-            for i in 0..plane {
-                chw[i] = (resized[i][0] - mean[0]) / std[0];
-                chw[plane + i] = (resized[i][1] - mean[1]) / std[1];
-                chw[2 * plane + i] = (resized[i][2] - mean[2]) / std[2];
+        let result = (|| {
+            let model_path = self.models_dir.join(model_file);
+            if !model_path.exists() {
+                return None;
             }
-            let input_tensor =
-                ort::value::Tensor::<f32>::from_array(([1usize, 3, in_h, in_w], chw))
-                    .map_err(|e| format!("{model_file} 输入张量构建失败: {e}"))?;
-            let outputs = session
-                .run(ort::inputs![input_tensor])
-                .map_err(|e| format!("{model_file} 推理失败: {e}"))?;
-            let (shape, slice) = outputs[0]
-                .try_extract_tensor::<f32>()
-                .map_err(|e| format!("{model_file} 输出张量读取失败: {e}"))?;
-            let dims: Vec<usize> = shape
-                .iter()
-                .filter_map(|&d| (d > 0).then_some(d as usize))
-                .collect();
-            let (out_h, out_w) = if dims.len() >= 2 {
-                (dims[dims.len() - 2], dims[dims.len() - 1])
-            } else {
-                (in_h, in_w)
-            };
-            if slice.len() < out_h * out_w || out_h == 0 || out_w == 0 {
-                return Err(format!("{model_file} 输出维度异常: {:?}", dims));
+            let dll_path = self.resolve_dll_path()?;
+            let mut inference=lifecycle::enter(&model_path).ok()?;
+            let cache=&mut *inference.guard;
+            let res: Result<Vec<f32>, String> = (|| {
+                let session = Self::ensure_session(cache, &dll_path, &model_path)?;
+                let (in_h, in_w) = infer_model_hw(session, h, w, multiple);
+                let resized = bilinear_resize_rgb(rgb_srgb, w, h, in_w, in_h);
+                let plane = in_w * in_h;
+                let mut chw = vec![0.0f32; 3 * plane];
+                for i in 0..plane {
+                    chw[i] = (resized[i][0] - mean[0]) / std[0];
+                    chw[plane + i] = (resized[i][1] - mean[1]) / std[1];
+                    chw[2 * plane + i] = (resized[i][2] - mean[2]) / std[2];
+                }
+                let input_tensor =
+                    ort::value::Tensor::<f32>::from_array(([1usize, 3, in_h, in_w], chw))
+                        .map_err(|e| format!("{model_file} 输入张量构建失败: {e}"))?;
+                let outputs = session
+                    .run(ort::inputs![input_tensor])
+                    .map_err(|e| format!("{model_file} 推理失败: {e}"))?;
+                let (shape, slice) = outputs[0]
+                    .try_extract_tensor::<f32>()
+                    .map_err(|e| format!("{model_file} 输出张量读取失败: {e}"))?;
+                let dims: Vec<usize> = shape
+                    .iter()
+                    .filter_map(|&d| (d > 0).then_some(d as usize))
+                    .collect();
+                let (out_h, out_w) = if dims.len() >= 2 {
+                    (dims[dims.len() - 2], dims[dims.len() - 1])
+                } else {
+                    (in_h, in_w)
+                };
+                if slice.len() < out_h * out_w || out_h == 0 || out_w == 0 || slice[..out_h * out_w].iter().any(|v| !v.is_finite()) {
+                    return Err(format!("{model_file} 输出维度异常: {:?}", dims));
+                }
+                Ok(bilinear_resize_plane(
+                    &slice[..out_h * out_w],
+                    out_w,
+                    out_h,
+                    w,
+                    h,
+                ))
+            })();
+            match res {
+                Ok(out) => {
+                    cache.last_error = None;
+                    Some(out)
+                }
+                Err(e) => {
+                    cache.last_error = Some(e);
+                    None
+                }
             }
-            Ok(bilinear_resize_plane(
-                &slice[..out_h * out_w],
-                out_w,
-                out_h,
-                w,
-                h,
-            ))
         })();
-        match res {
-            Ok(out) => {
-                cache.last_error = None;
-                Some(out)
-            }
-            Err(e) => {
-                cache.last_error = Some(e);
-                None
-            }
-        }
+        self.record_run(model_file, result.is_some());
+        result
     }
 
     /// Run a 2-input LaMa ONNX inpainting model (`image: [1,3,512,512]`, `mask: [1,1,512,512]` -> `[1,3,512,512]`).
@@ -366,64 +353,68 @@ impl OnnxPackStatus {
         if !self.runtime_dll_found || !self.lama_model {
             return None;
         }
-        let model_path = self.models_dir.join("lama.onnx");
-        if !model_path.exists() {
-            return None;
-        }
-        let dll_path = self.resolve_dll_path()?;
-        let mut inference=lifecycle::enter(&model_path).ok()?;
-        let cache=&mut *inference.guard;
-        let res: Result<Vec<[f32; 3]>, String> = (|| {
-            let session = Self::ensure_session(cache, &dll_path, &model_path)?;
-            let (in_h, in_w) = infer_model_hw(session, 512, 512, 8);
-            let resized_rgb = bilinear_resize_rgb(rgb_srgb, w, h, in_w, in_h);
-            let resized_mask = bilinear_resize_plane(mask_bin, w, h, in_w, in_h);
-            let plane = in_w * in_h;
-            let mut img_chw = vec![0.0f32; 3 * plane];
-            let mut msk_chw = vec![0.0f32; plane];
-            for i in 0..plane {
-                let m = if resized_mask[i] > 0.25 { 1.0f32 } else { 0.0f32 };
-                msk_chw[i] = m;
-                img_chw[i] = resized_rgb[i][0] * (1.0 - m);
-                img_chw[plane + i] = resized_rgb[i][1] * (1.0 - m);
-                img_chw[2 * plane + i] = resized_rgb[i][2] * (1.0 - m);
+        let result = (|| {
+            let model_path = self.models_dir.join("lama.onnx");
+            if !model_path.exists() {
+                return None;
             }
-            let t_img = ort::value::Tensor::<f32>::from_array(([1usize, 3, in_h, in_w], img_chw))
-                .map_err(|e| format!("lama.onnx 图像张量构建失败: {e}"))?;
-            let t_msk = ort::value::Tensor::<f32>::from_array(([1usize, 1, in_h, in_w], msk_chw))
-                .map_err(|e| format!("lama.onnx 蒙版张量构建失败: {e}"))?;
-            let outputs = session
-                .run(ort::inputs![t_img, t_msk])
-                .map_err(|e| format!("lama.onnx 推理失败: {e}"))?;
-            let (_shape, slice) = outputs[0]
-                .try_extract_tensor::<f32>()
-                .map_err(|e| format!("lama.onnx 输出张量读取失败: {e}"))?;
-            if slice.len() < 3 * plane {
-                return Err("lama.onnx 输出通道不足".into());
+            let dll_path = self.resolve_dll_path()?;
+            let mut inference=lifecycle::enter(&model_path).ok()?;
+            let cache=&mut *inference.guard;
+            let res: Result<Vec<[f32; 3]>, String> = (|| {
+                let session = Self::ensure_session(cache, &dll_path, &model_path)?;
+                let (in_h, in_w) = infer_model_hw(session, 512, 512, 8);
+                let resized_rgb = bilinear_resize_rgb(rgb_srgb, w, h, in_w, in_h);
+                let resized_mask = bilinear_resize_plane(mask_bin, w, h, in_w, in_h);
+                let plane = in_w * in_h;
+                let mut img_chw = vec![0.0f32; 3 * plane];
+                let mut msk_chw = vec![0.0f32; plane];
+                for i in 0..plane {
+                    let m = if resized_mask[i] > 0.25 { 1.0f32 } else { 0.0f32 };
+                    msk_chw[i] = m;
+                    img_chw[i] = resized_rgb[i][0] * (1.0 - m);
+                    img_chw[plane + i] = resized_rgb[i][1] * (1.0 - m);
+                    img_chw[2 * plane + i] = resized_rgb[i][2] * (1.0 - m);
+                }
+                let t_img = ort::value::Tensor::<f32>::from_array(([1usize, 3, in_h, in_w], img_chw))
+                    .map_err(|e| format!("lama.onnx 图像张量构建失败: {e}"))?;
+                let t_msk = ort::value::Tensor::<f32>::from_array(([1usize, 1, in_h, in_w], msk_chw))
+                    .map_err(|e| format!("lama.onnx 蒙版张量构建失败: {e}"))?;
+                let outputs = session
+                    .run(ort::inputs![t_img, t_msk])
+                    .map_err(|e| format!("lama.onnx 推理失败: {e}"))?;
+                let (_shape, slice) = outputs[0]
+                    .try_extract_tensor::<f32>()
+                    .map_err(|e| format!("lama.onnx 输出张量读取失败: {e}"))?;
+                if slice.len() < 3 * plane || slice[..3 * plane].iter().any(|v| !v.is_finite()) {
+                    return Err("lama.onnx 输出数据异常".into());
+                }
+                // Handle both [0..1] and [0..255] LaMa ONNX export variants automatically
+                let max_val = slice[..3 * plane].iter().copied().fold(0.0f32, f32::max);
+                let scale = if max_val > 2.0 { 1.0 / 255.0 } else { 1.0 };
+                let mut out_in = vec![[0.0f32; 3]; plane];
+                for i in 0..plane {
+                    out_in[i] = [
+                        (slice[i] * scale).clamp(0.0, 1.0),
+                        (slice[plane + i] * scale).clamp(0.0, 1.0),
+                        (slice[2 * plane + i] * scale).clamp(0.0, 1.0),
+                    ];
+                }
+                Ok(bilinear_resize_rgb(&out_in, in_w, in_h, w, h))
+            })();
+            match res {
+                Ok(out) => {
+                    cache.last_error = None;
+                    Some(out)
+                }
+                Err(e) => {
+                    cache.last_error = Some(e);
+                    None
+                }
             }
-            // Handle both [0..1] and [0..255] LaMa ONNX export variants automatically
-            let max_val = slice[..3 * plane].iter().copied().fold(0.0f32, f32::max);
-            let scale = if max_val > 2.0 { 1.0 / 255.0 } else { 1.0 };
-            let mut out_in = vec![[0.0f32; 3]; plane];
-            for i in 0..plane {
-                out_in[i] = [
-                    (slice[i] * scale).clamp(0.0, 1.0),
-                    (slice[plane + i] * scale).clamp(0.0, 1.0),
-                    (slice[2 * plane + i] * scale).clamp(0.0, 1.0),
-                ];
-            }
-            Ok(bilinear_resize_rgb(&out_in, in_w, in_h, w, h))
         })();
-        match res {
-            Ok(out) => {
-                cache.last_error = None;
-                Some(out)
-            }
-            Err(e) => {
-                cache.last_error = Some(e);
-                None
-            }
-        }
+        self.record_run("lama.onnx", result.is_some());
+        result
     }
 }
 
@@ -440,6 +431,11 @@ pub struct VisionMaps {
     pub stats: SemanticRegionStats,
     pub features: Vec<u8>,
     pub tone: Vec<u8>,
+    pub segmented: bool,
+    pub depth_estimated: bool,
+    pub clothes_parsed: bool,
+    /// Detector bounds in source coordinates, indexed by face_id - 1.
+    pub face_bounds: Vec<[f32;4]>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -455,6 +451,8 @@ pub struct SemanticRegionStats {
     pub subject_luma: f32,
     pub bg_luma: f32,
     pub subject_vs_bg_ev: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub regions: Option<serde_json::Value>,
 }
 
 #[inline]
@@ -668,6 +666,7 @@ pub fn compute_semantic_stats_on_rgba(
         subject_luma: (subject_luma * 100.0).round() / 100.0,
         bg_luma: (bg_luma * 100.0).round() / 100.0,
         subject_vs_bg_ev,
+        regions: None,
     }
 }
 
@@ -921,6 +920,8 @@ pub fn compute_vision_maps_oriented(
     // Edge-preserving guided refinement on all 4 semantic/depth channels
     let sky = guided_refine(&luma, &sky_conn, w, h, 4, 0.006);
     let skin = guided_refine(&luma, &skin_raw, w, h, 3, 0.004);
+    let segmented = onnx_seg_opt.is_some();
+    let depth_estimated = onnx_depth_opt.is_some();
     let subj = if let Some(s_onnx) = onnx_seg_opt {
         guided_refine(&luma, &s_onnx, w, h, 2, 0.004)
     } else {
@@ -1020,11 +1021,13 @@ pub fn compute_vision_maps_oriented(
         subject_luma: (subject_luma * 100.0).round() / 100.0,
         bg_luma: (bg_luma * 100.0).round() / 100.0,
         subject_vs_bg_ev,
+        regions: None,
     };
 
     let mut maps=VisionMaps {
         width: w as u32, height: h as u32, rgba, stats,
-        features:Vec::new(),tone:Vec::new(),
+        features:Vec::new(),tone:Vec::new(),segmented,depth_estimated,clothes_parsed:false,
+        face_bounds:Vec::new(),
     };
     if let Some(pack)=onnx_pack.filter(|p|p.runtime_dll_found && (p.portrait||p.clothes)){
         if let Err(err)=portrait::refine(&mut maps,decoded,pack,auto_gain) {
@@ -1265,6 +1268,9 @@ pub fn apply_inpaint_regions_with_onnx(
         fill_pyramid(&mut img, &mask, w, h, 0);
     }
 
+    if let Some(pack) = onnx_pack {
+        pack.record_removal(lama_applied, &mask, &orig, &img);
+    }
     // Soft feathered composite back into RGBA16F
     let mut out16 = Vec::with_capacity(w * h * 4);
     let one = f16::from_f32(1.0).to_bits();
@@ -1728,6 +1734,7 @@ mod tests {
         let cleaned = apply_inpaint_regions(
             &d_bar,
             &[BrushStroke {
+                filled: false,
                 points: vec![[0.2, 0.48], [0.8, 0.48]],
                 radius: 0.06,
                 erase: false,
@@ -1800,6 +1807,7 @@ mod tests {
         let filled = apply_inpaint_regions_with_onnx(
             &d_hole,
             &[BrushStroke {
+                filled: false,
                 points: vec![[0.5, 0.5]],
                 radius: 0.34, // covers full 24x24 diagonal (~17px) + feather cleanly
                 erase: false,
