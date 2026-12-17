@@ -114,12 +114,13 @@ impl Entry {
             })
             .optional()?;
         if let Some((id, size, mtime, hash)) = prior {
+            let restored = db.execute("DELETE FROM removed WHERE pid=?", [id])? > 0;
             // Reuse existing v0.20.1 SHA-256 thumbnail names without hashing the file.
             if size == self.size
                 && mtime == self.mtime
                 && (!hash.starts_with("idx_") || hash == self.key)
             {
-                return Ok(false);
+                return Ok(restored);
             }
             db.prepare_cached(
                 "UPDATE photos SET hash=?1,size=?2,mtime=?3,width=0,height=0,meta='{}',

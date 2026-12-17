@@ -334,8 +334,11 @@ pub fn show_develop(app: &mut PortraitApp, ctx: &egui::Context, frame: &eframe::
                                 if app.canvas_tool == CanvasTool::Brush {
                                     app.canvas_tool = CanvasTool::Pan;
                                 } else {
-                                    app.ensure_brush_layer();
-                                    app.canvas_tool = CanvasTool::Brush;
+                                    if app.ensure_brush_layer() != usize::MAX {
+                                        app.canvas_tool = CanvasTool::Brush;
+                                    } else {
+                                        app.notify(ctx, "最多同时启用 16 层蒙版");
+                                    }
                                 }
                             }
                             if icon_button(
@@ -531,7 +534,7 @@ fn show_viewport(
                 app.zoom = 1.0;
                 app.pan = [0.0, 0.0];
             } else {
-                let target_z = true_100_zoom.max(1.5);
+                let target_z = true_100_zoom.max(1.0);
                 let cnorm = stage_resp
                     .interact_pointer_pos()
                     .map(|p| {
@@ -626,6 +629,27 @@ fn show_viewport(
         }
 
         // Handle middle-mouse pan directly so any tool can pan effortlessly
+        if app.develop.portrait_open && app.canvas_tool == CanvasTool::Pan && stage_resp.clicked() {
+            if let Some(pos) = stage_resp
+                .interact_pointer_pos()
+                .filter(|p| draw_rect.contains(*p))
+            {
+                let [x, y] = photo_uv_to_source_uv(
+                    pos_to_puv(pos),
+                    &app.draft,
+                    decoded.width,
+                    decoded.height,
+                );
+                if let Some(i) = app
+                    .develop
+                    .bounds
+                    .iter()
+                    .position(|b| x >= b[0] && x <= b[2] && y >= b[1] && y <= b[3])
+                {
+                    app.active_person = i as u8 + 1;
+                }
+            }
+        }
         if mid_pan && stage_resp.hovered() && app.zoom > 1.01 {
             let d = ctx.input(|i| i.pointer.delta());
             if d.length_sq() > 0.0 {
@@ -766,7 +790,7 @@ fn show_viewport(
                                 let puv = pos_to_puv(pos);
                                 let suv = photo_uv_to_source_uv(
                                     puv,
-                                    &app.draft.geometry,
+                                    &app.draft,
                                     decoded.width,
                                     decoded.height,
                                 );
@@ -972,7 +996,10 @@ fn show_viewport(
                                     layer.strokes.push(BrushStroke {
                                         filled: false,
                                         points: vec![puv],
-                                        radius: app.brush_radius,
+                                        radius: app.brush_radius
+                                            * (rot_w as f32 * crop_box[2])
+                                                .min(rot_h as f32 * crop_box[3])
+                                            / rot_w.min(rot_h).max(1) as f32,
                                         erase: app.brush_erase,
                                     });
                                     app.active_brush_stroke = true;
@@ -1121,7 +1148,8 @@ fn show_viewport(
                     ctx.set_cursor_icon(egui::CursorIcon::None);
                 }
                 if !layers_locked {
-                    let crop_scale = crop_box[2].min(crop_box[3]).clamp(0.05, 1.0);
+                    let crop_scale = (rot_w as f32 * crop_box[2]).min(rot_h as f32 * crop_box[3])
+                        / rot_w.min(rot_h).max(1) as f32;
                     let src_radius = (app.inpaint_radius * crop_scale).clamp(0.004, 0.25);
                     if stage_resp.drag_started() || stage_resp.clicked() {
                         if let Some(pos) = stage_resp.interact_pointer_pos() {
@@ -1130,7 +1158,7 @@ fn show_viewport(
                                 let puv = pos_to_puv(pos);
                                 let suv = photo_uv_to_source_uv(
                                     puv,
-                                    &app.draft.geometry,
+                                    &app.draft,
                                     decoded.width,
                                     decoded.height,
                                 );
@@ -1153,7 +1181,7 @@ fn show_viewport(
                             let puv = pos_to_puv(pos);
                             let suv = photo_uv_to_source_uv(
                                 puv,
-                                &app.draft.geometry,
+                                &app.draft,
                                 decoded.width,
                                 decoded.height,
                             );
@@ -1260,7 +1288,7 @@ fn show_viewport(
                         app.zoom = 1.0;
                         app.pan = [0.0, 0.0];
                     } else {
-                        app.zoom = true_100_zoom.max(1.5);
+                        app.zoom = true_100_zoom.max(1.0);
                     }
                 }
                 Some("copy") => app.copy_active_recipe(ctx),
@@ -1298,10 +1326,11 @@ fn show_viewport(
                 }
             })
             .unwrap_or(&app.draft);
-        let mut render_recipe=render_recipe.clone();
+        let mut render_recipe = render_recipe
+            .resolved_faces(&app.develop.bounds)
+            .into_owned();
         if in_crop {
-            super::develop::rotate_recipe(&mut render_recipe,rotation);
-            render_recipe.geometry.rotate=app.develop.crop_angle;
+            app.develop.stage_geometry(&mut render_recipe);
         }
         let mut params = GpuParams::from_recipe(
             &render_recipe,
@@ -1433,8 +1462,15 @@ fn show_viewport(
             CanvasTool::Brush => {
                 if let Some(pos) = ctx.pointer_hover_pos() {
                     if draw_rect.contains(pos) {
-                        let r_px = (app.brush_radius * draw_rect.width() * app.zoom).clamp(4.0, 260.0);
-                        let col = if app.brush_erase { WARN } else { Color32::WHITE };
+                        let r_px = (app.brush_radius
+                            * draw_rect.width().min(draw_rect.height())
+                            * app.zoom)
+                            .clamp(4.0, 260.0);
+                        let col = if app.brush_erase {
+                            WARN
+                        } else {
+                            Color32::WHITE
+                        };
                         ui.painter().circle_stroke(pos, r_px, Stroke::new(1.4, col));
                         ui.painter().circle_stroke(pos, (r_px - 1.4).max(1.0), Stroke::new(1.0, Color32::from_rgba_unmultiplied(0, 0, 0, 150)));
                         ui.painter().circle_filled(pos, 1.8, col);
@@ -1505,13 +1541,18 @@ fn show_viewport(
             CanvasTool::Inpaint => {
                 if let Some(pos) = ctx.pointer_hover_pos() {
                     if draw_rect.contains(pos) {
-                        let r_px = (app.inpaint_radius * draw_rect.width() * app.zoom).clamp(4.0, 220.0);
+                        let r_px = (app.inpaint_radius
+                            * draw_rect.width().min(draw_rect.height())
+                            * app.zoom)
+                            .clamp(4.0, 220.0);
                         ui.painter().circle_stroke(pos, r_px, Stroke::new(1.6, ERR));
                         ui.painter().circle_filled(pos, 1.8, ERR);
                     }
                 }
                 if app.active_inpaint_stroke {
-                    let r_px = (app.inpaint_radius * draw_rect.width() * app.zoom).clamp(4.0, 220.0);
+                    let r_px =
+                        (app.inpaint_radius * draw_rect.width().min(draw_rect.height()) * app.zoom)
+                            .clamp(4.0, 220.0);
                     for pt in &app.inpaint_preview_pts {
                         ui.painter().circle_filled(
                             view_uv_to_pos(*pt),
@@ -1584,8 +1625,7 @@ fn show_viewport(
                                         if ghost_button(ui, None, "重置", false).clicked() {
                                             app.crop_draft = [0.0, 0.0, 1.0, 1.0];
                                             app.crop_aspect = None;
-                                            app.develop.crop_angle=0.;
-                                            app.develop.crop_turn=0;
+                                            app.reset_crop_stage();
                                         }
                                         if primary_button(ui, Some(Icon::Check), "应用", true).clicked() {
                                             app.apply_crop_draft(ctx,frame);
@@ -1856,6 +1896,26 @@ fn show_viewport(
             let narrow = ui.available_width() < 634.0;
             let tiny = ui.available_width() < 340.0;
             ui.horizontal_centered(|ui| {
+                if narrow {
+                    if let Some(photo) = app.active_photo.as_ref() {
+                        let display = format!(
+                            "{}{}",
+                            if photo.state == "已确认" {
+                                "✓ "
+                            } else {
+                                ""
+                            },
+                            photo.name
+                        );
+                        let short = truncate_to_width(
+                            ui.painter(),
+                            &display,
+                            FontId::proportional(FONT_SM),
+                            if tiny { 56. } else { 102. },
+                        );
+                        ui.small(short).on_hover_text(display);
+                    }
+                }
                 ui.spacing_mut().item_spacing.x = 6.0;
                 if let Some(photo) = app.active_photo.clone().filter(|_|!narrow) {
                     let name_max = if compact { 110.0 } else { 200.0 };
@@ -1933,7 +1993,13 @@ fn show_viewport(
                     let zoom_lbl = if app.zoom <= 1.02 {
                         "适屏".to_string()
                     } else {
-                        format!("{:.0}%", (app.zoom / true_100_zoom.max(0.1)) * 100.0)
+                        if app.active_decoded.as_ref().is_some_and(|img| {
+                            img.width < img.orig_width || img.height < img.orig_height
+                        }) {
+                            "代理预览".into()
+                        } else {
+                            format!("{:.0}%", (app.zoom / true_100_zoom.max(0.1)) * 100.)
+                        }
                     };
                     if ghost_button(ui, None, &zoom_lbl, app.zoom > 1.05)
                         .on_hover_text("单击在 适屏 / 100% 之间切换，滚轮以鼠标位置缩放")
@@ -1943,7 +2009,7 @@ fn show_viewport(
                             app.zoom = 1.0;
                             app.pan = [0.0, 0.0];
                         } else {
-                            app.zoom = true_100_zoom.max(1.5);
+                            app.zoom = true_100_zoom.max(1.0);
                             app.pan = [0.0, 0.0];
                         }
                     }
@@ -2386,7 +2452,9 @@ fn accordion_section(
     }
 
     if reset_clicked {
-        if let Some(f) = on_reset {
+        if id == "crop" && app.canvas_tool == CanvasTool::Crop {
+            app.reset_crop_stage();
+        } else if let Some(f) = on_reset {
             f(&mut app.draft);
             *changed = true;
             *committed = true;
@@ -2498,6 +2566,291 @@ fn show_adjust_panel(
                     }
                 });
             }
+            // 8. 人像精修 (effects lock)
+            let m_port = app.draft.portrait_modified();
+            accordion_section(
+                app,
+                ui,
+                "portrait",
+                Icon::Portrait,
+                "人像精修",
+                Some("effects"),
+                m_port,
+                false,
+                Some(|r| {
+                    r.effects.portrait = Default::default();
+                    r.effects.faces.clear();
+                    r.effects.anchors.clear();
+                    r.effects.skin_shift = [0.0; 3];
+                    r.effects.fabric = 0.0;
+                }),
+                &mut changed,
+                &mut committed,
+                |app, ui, locked, ch, cm| {
+                    app.develop.portrait_open = true;
+                    let count = app.active_sem_stats.face_count;
+                    if count > 0 {
+                        ui.horizontal_wrapped(|ui| {
+                            for i in 0..=count {
+                                let name = if i == 0 {
+                                    "通用".to_owned()
+                                } else {
+                                    format!("人物 {i}")
+                                };
+                                if ui.selectable_label(i == app.active_person, name).clicked() {
+                                    app.active_person = i;
+                                }
+                            }
+                        });
+                        if count > 1 {
+                            ui.small("可直接点选画面中的人物 · 编号按原片位置");
+                        }
+                    } else if app.inpaint_busy {
+                        ui.small("正在分析面部区域…");
+                    } else if !app.active_sem_stats.parsed {
+                        if ui.link("设置 · 下载人脸分区，启用五官精修").clicked() {
+                            app.open_settings();
+                            app.local_models_tab = true;
+                        }
+                    } else {
+                        ui.small("当前照片未检测到人脸");
+                    }
+                    let id = app.active_person.min(count);
+                    let fx = &mut app.draft.effects;
+                    let slot = fx.face_slot(id, &app.develop.bounds).unwrap_or(0);
+                    if fx.faces.len()
+                        > (1..=count)
+                            .filter(|&i| fx.face_slot(i, &app.develop.bounds).is_some())
+                            .count()
+                    {
+                        ui.colored_label(
+                            WARN,
+                            "存在未匹配的分人调整，已暂停该部分。请重新选择人物。",
+                        );
+                    }
+                    if slot != 0
+                        && fx.faces.contains_key(&slot)
+                        && !locked
+                        && ui.small_button("此人恢复通用设置").clicked()
+                    {
+                        fx.faces.remove(&slot);
+                        fx.anchors.remove(&slot);
+                        *ch = true;
+                        *cm = true;
+                    }
+                    let mut pt = fx.faces.get(&slot).copied().unwrap_or(fx.portrait);
+                    let before = pt;
+                    if !locked
+                        && count > 0
+                        && ui
+                            .button("自然精修")
+                            .on_hover_text("保留毛孔，均匀肤色与小范围光影，轻微补光")
+                            .clicked()
+                    {
+                        pt = crate::recipe::Portrait {
+                            skin_smooth: 35.,
+                            pore_keep: 82.,
+                            blemish: 45.,
+                            dodge_burn: 38.,
+                            shine: 30.,
+                            skin_even: 36.,
+                            redness: 28.,
+                            under_eye: 25.,
+                            eye_enhance: 20.,
+                            fill_light: 12.,
+                            ..Default::default()
+                        };
+                        *cm = true;
+                    }
+                    ui.add_space(4.);
+                    ui.small("皮肤质感");
+                    pro_slider(
+                        ui,
+                        "自然磨皮",
+                        &mut pt.skin_smooth,
+                        0.0..=100.0,
+                        0.0,
+                        0,
+                        locked,
+                        None,
+                        ch,
+                        cm,
+                    );
+                    pro_slider(
+                        ui,
+                        "纹理保留",
+                        &mut pt.pore_keep,
+                        0.0..=100.0,
+                        80.0,
+                        0,
+                        locked,
+                        None,
+                        ch,
+                        cm,
+                    );
+                    pro_slider(
+                        ui,
+                        "瑕疵修复",
+                        &mut pt.blemish,
+                        0.0..=100.0,
+                        0.0,
+                        0,
+                        locked,
+                        None,
+                        ch,
+                        cm,
+                    );
+                    pro_slider(
+                        ui,
+                        "光影均匀",
+                        &mut pt.dodge_burn,
+                        0.0..=100.0,
+                        0.0,
+                        0,
+                        locked,
+                        None,
+                        ch,
+                        cm,
+                    );
+                    pro_slider(
+                        ui,
+                        "油光控制",
+                        &mut pt.shine,
+                        0.0..=100.0,
+                        0.0,
+                        0,
+                        locked,
+                        None,
+                        ch,
+                        cm,
+                    );
+                    ui.add_space(4.);
+                    ui.small("肤色");
+                    pro_slider(
+                        ui,
+                        "肤色统一",
+                        &mut pt.skin_even,
+                        0.0..=100.0,
+                        0.0,
+                        0,
+                        locked,
+                        None,
+                        ch,
+                        cm,
+                    );
+                    pro_slider(
+                        ui,
+                        "减轻泛红",
+                        &mut pt.redness,
+                        0.0..=100.0,
+                        0.0,
+                        0,
+                        locked,
+                        None,
+                        ch,
+                        cm,
+                    );
+                    pro_slider(
+                        ui,
+                        "肤色明度",
+                        &mut pt.skin_light,
+                        -100.0..=100.0,
+                        0.0,
+                        0,
+                        locked,
+                        None,
+                        ch,
+                        cm,
+                    );
+                    ui.add_space(4.);
+                    ui.small("五官与光线");
+                    pro_slider(
+                        ui,
+                        "黑眼圈淡化",
+                        &mut pt.under_eye,
+                        0.0..=100.0,
+                        0.0,
+                        0,
+                        locked || count == 0,
+                        None,
+                        ch,
+                        cm,
+                    );
+                    pro_slider(
+                        ui,
+                        "眼神光",
+                        &mut pt.eye_enhance,
+                        0.0..=100.0,
+                        0.0,
+                        0,
+                        locked || count == 0,
+                        None,
+                        ch,
+                        cm,
+                    );
+                    pro_slider(
+                        ui,
+                        "眼白净化",
+                        &mut pt.sclera,
+                        0.0..=100.0,
+                        0.0,
+                        0,
+                        locked || count == 0,
+                        None,
+                        ch,
+                        cm,
+                    );
+                    pro_slider(
+                        ui,
+                        "自然齿白",
+                        &mut pt.teeth_whiten,
+                        0.0..=100.0,
+                        0.0,
+                        0,
+                        locked || count == 0,
+                        None,
+                        ch,
+                        cm,
+                    );
+                    pro_slider(
+                        ui,
+                        "面部补光",
+                        &mut pt.fill_light,
+                        0.0..=100.0,
+                        0.0,
+                        0,
+                        locked || count == 0,
+                        None,
+                        ch,
+                        cm,
+                    );
+                    if before != pt {
+                        if id == 0 {
+                            fx.portrait = pt;
+                        } else if let Some(key) = fx.bind_face(id, &app.develop.bounds) {
+                            fx.faces.insert(key, pt);
+                        }
+                        *ch = true;
+                    }
+                    ui.separator();
+                    if !app.onnx_status.clothes {
+                        ui.small("衣物平整需要在设置中下载服装分割模型");
+                    }
+                    pro_slider(
+                        ui,
+                        "衣物平整",
+                        &mut fx.fabric,
+                        0.0..=100.0,
+                        0.0,
+                        0,
+                        locked || !app.onnx_status.clothes,
+                        None,
+                        ch,
+                        cm,
+                    );
+                },
+            );
+
             // 1. 光线 (tone lock)
             let m_tone = app.draft.tone_modified();
             accordion_section(
@@ -2965,77 +3318,6 @@ fn show_adjust_panel(
                 },
             );
 
-            // 8. 人像精修 (effects lock)
-            let m_port = app.draft.portrait_modified();
-            accordion_section(
-                app,
-                ui,
-                "portrait",
-                Icon::Portrait,
-                "人像精修",
-                Some("effects"),
-                m_port,
-                false,
-                Some(|r| {
-                    r.effects.portrait = Default::default();
-                    r.effects.faces.clear();
-                    r.effects.skin_shift = [0.0;3];
-                    r.effects.fabric = 0.0;
-                }),
-                &mut changed,
-                &mut committed,
-                |app, ui, locked, ch, cm| {
-                    app.develop.portrait_open=true;
-                    let count=app.active_sem_stats.face_count;
-                    if count>0 {
-                        ui.horizontal_wrapped(|ui| {
-                            for i in 0..=count {
-                                let name=if i==0 {"通用".to_owned()}else{format!("人物 {i}")};
-                                if ui.selectable_label(i==app.active_person,name).clicked(){app.active_person=i;}
-                            }
-                        });
-                        if count>1 {ui.small("人物从左到右编号，单独调整优先于通用设置");}
-                    } else if app.inpaint_busy {ui.small("正在分析面部区域…");}
-                    else if !app.active_sem_stats.parsed {
-                        if ui.link("设置 · 下载人脸分区，启用五官精修").clicked(){app.open_settings();app.local_models_tab=true;}
-                    } else {ui.small("当前照片未检测到人脸");}
-                    let id=app.active_person.min(count);
-                    let fx=&mut app.draft.effects;
-                    if id!=0 && fx.faces.contains_key(&id) && !locked && ui.small_button("此人恢复通用设置").clicked(){
-                        fx.faces.remove(&id); *ch=true; *cm=true;
-                    }
-                    let mut pt=fx.faces.get(&id).copied().unwrap_or(fx.portrait);
-                    let before=pt;
-                    if !locked && count>0 && ui.button("自然精修").on_hover_text("保留毛孔，均匀肤色与小范围光影，轻微补光").clicked(){
-                        pt=crate::recipe::Portrait{skin_smooth:35.,pore_keep:82.,blemish:45.,dodge_burn:38.,shine:30.,skin_even:36.,redness:28.,under_eye:25.,eye_enhance:20.,fill_light:12.,..Default::default()};
-                        *cm=true;
-                    }
-                    ui.add_space(4.); ui.small("皮肤质感");
-                    pro_slider(ui, "自然磨皮", &mut pt.skin_smooth, 0.0..=100.0, 0.0, 0, locked, None, ch, cm);
-                    pro_slider(ui, "纹理保留", &mut pt.pore_keep, 0.0..=100.0, 80.0, 0, locked, None, ch, cm);
-                    pro_slider(ui, "瑕疵修复", &mut pt.blemish, 0.0..=100.0, 0.0, 0, locked, None, ch, cm);
-                    pro_slider(ui, "光影均匀", &mut pt.dodge_burn, 0.0..=100.0, 0.0, 0, locked, None, ch, cm);
-                    pro_slider(ui, "油光控制", &mut pt.shine, 0.0..=100.0, 0.0, 0, locked, None, ch, cm);
-                    ui.add_space(4.); ui.small("肤色");
-                    pro_slider(ui, "肤色统一", &mut pt.skin_even, 0.0..=100.0, 0.0, 0, locked, None, ch, cm);
-                    pro_slider(ui, "减轻泛红", &mut pt.redness, 0.0..=100.0, 0.0, 0, locked, None, ch, cm);
-                    pro_slider(ui, "肤色明度", &mut pt.skin_light, -100.0..=100.0, 0.0, 0, locked, None, ch, cm);
-                    ui.add_space(4.); ui.small("五官与光线");
-                    pro_slider(ui, "黑眼圈淡化", &mut pt.under_eye, 0.0..=100.0, 0.0, 0, locked || count==0, None, ch, cm);
-                    pro_slider(ui, "眼神光", &mut pt.eye_enhance, 0.0..=100.0, 0.0, 0, locked || count==0, None, ch, cm);
-                    pro_slider(ui, "眼白净化", &mut pt.sclera, 0.0..=100.0, 0.0, 0, locked || count==0, None, ch, cm);
-                    pro_slider(ui, "自然齿白", &mut pt.teeth_whiten, 0.0..=100.0, 0.0, 0, locked || count==0, None, ch, cm);
-                    pro_slider(ui, "面部补光", &mut pt.fill_light, 0.0..=100.0, 0.0, 0, locked || count==0, None, ch, cm);
-                    if before!=pt {
-                        if id==0 {fx.portrait=pt;}else{fx.faces.insert(id,pt);}
-                        *ch=true;
-                    }
-                    ui.separator();
-                    if !app.onnx_status.clothes {ui.small("衣物平整需要在设置中下载服装分割模型");}
-                    pro_slider(ui,"衣物平整",&mut fx.fabric,0.0..=100.0,0.0,0,locked || !app.onnx_status.clothes,None,ch,cm);
-                },
-            );
-
             // 9. 光学校正 (optics lock)
             let m_opt = app.draft.optics_modified();
             accordion_section(
@@ -3090,6 +3372,12 @@ fn show_adjust_panel(
                 &mut changed,
                 &mut committed,
                 |app, ui, locked, ch, cm| {
+                    let active = app.draft.layers.iter().filter(|l| l.enabled).count();
+                    let space = active < crate::gpu::MAX_GPU_MASKS;
+                    ui.label(format!(
+                        "已启用 {active} / 16 层{}",
+                        if space { "" } else { " · 请先关闭一层" }
+                    ));
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
                         for kind in [
@@ -3100,12 +3388,13 @@ fn show_adjust_panel(
                             MaskKind::Brush,
                         ] {
                             if !locked
+                                && space
                                 && ghost_button(ui, None, &format!("+ {}", kind.label()), false)
                                     .clicked()
                             {
                                 let idx = app.draft.layers.len();
                                 app.draft.layers.push(MaskLayer {
-                                    id: format!("manual:{idx}"),
+                                    id: uuid::Uuid::new_v4().to_string(),
                                     name: format!("{} {}", kind.label(), idx + 1),
                                     kind,
                                     ..Default::default()
@@ -3132,12 +3421,13 @@ fn show_adjust_panel(
                             SemanticTarget::DepthFar,
                         ] {
                             if !locked
+                                && space
                                 && ghost_button(ui, None, &format!("+ {}", sem.label()), false)
                                     .clicked()
                             {
                                 let idx = app.draft.layers.len();
                                 app.draft.layers.push(MaskLayer {
-                                    id: format!("sem:{idx}"),
+                                    id: uuid::Uuid::new_v4().to_string(),
                                     name: sem.label().into(),
                                     kind: MaskKind::Semantic,
                                     semantic: sem,
@@ -3181,7 +3471,11 @@ fn show_adjust_panel(
                                 )
                                 .clicked()
                             {
-                                app.draft.layers[idx].enabled = !app.draft.layers[idx].enabled;
+                                if space || app.draft.layers[idx].enabled {
+                                    app.draft.layers[idx].enabled = !app.draft.layers[idx].enabled;
+                                } else {
+                                    return;
+                                }
                                 *ch = true;
                                 *cm = true;
                             }
@@ -3361,7 +3655,7 @@ fn show_adjust_panel(
                 Some("crop"),
                 m_geo,
                 false,
-                Some(|r| r.geometry = Default::default()),
+                Some(super::develop::reset_geometry),
                 &mut changed,
                 &mut committed,
                 |app, ui, locked, ch, cm| {
@@ -3380,9 +3674,44 @@ fn show_adjust_panel(
                         &mut angle_changed,
                         &mut angle_done,
                     );
-                    if !staging{*ch|=angle_changed;*cm|=angle_done;}
-                    pro_slider(ui, "垂直透视", &mut app.draft.geometry.vertical, -100.0..=100.0, 0.0, 0, locked, None, ch, cm);
-                    pro_slider(ui, "水平透视", &mut app.draft.geometry.horizontal, -100.0..=100.0, 0.0, 0, locked, None, ch, cm);
+                    if !staging {
+                        *ch |= angle_changed;
+                        *cm |= angle_done;
+                    }
+                    let geo = if staging {
+                        &mut app.develop.crop_geo
+                    } else {
+                        &mut app.draft.geometry
+                    };
+                    let (mut changed_geo, mut done_geo) = (false, false);
+                    pro_slider(
+                        ui,
+                        "垂直透视",
+                        &mut geo.vertical,
+                        -100.0..=100.0,
+                        0.,
+                        0,
+                        locked,
+                        None,
+                        &mut changed_geo,
+                        &mut done_geo,
+                    );
+                    pro_slider(
+                        ui,
+                        "水平透视",
+                        &mut geo.horizontal,
+                        -100.0..=100.0,
+                        0.,
+                        0,
+                        locked,
+                        None,
+                        &mut changed_geo,
+                        &mut done_geo,
+                    );
+                    if !staging {
+                        *ch |= changed_geo;
+                        *cm |= done_geo;
+                    }
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
@@ -3398,15 +3727,21 @@ fn show_adjust_panel(
                                 }
                             }
                         }
-                        if !locked && ghost_button(ui, None, "水平翻转", app.draft.geometry.flip_h).clicked() {
-                            app.draft.geometry.flip_h = !app.draft.geometry.flip_h;
-                            *ch = true;
-                            *cm = true;
-                        }
-                        if !locked && ghost_button(ui, None, "垂直翻转", app.draft.geometry.flip_v).clicked() {
-                            app.draft.geometry.flip_v = !app.draft.geometry.flip_v;
-                            *ch = true;
-                            *cm = true;
+                        let geo = if staging {
+                            &mut app.develop.crop_geo
+                        } else {
+                            &mut app.draft.geometry
+                        };
+                        for (label, value) in
+                            [("水平翻转", &mut geo.flip_h), ("垂直翻转", &mut geo.flip_v)]
+                        {
+                            if !locked && ghost_button(ui, None, label, *value).clicked() {
+                                *value = !*value;
+                                if !staging {
+                                    *ch = true;
+                                    *cm = true;
+                                }
+                            }
                         }
                     });
                     let (src_w, src_h) = app
@@ -4255,11 +4590,12 @@ fn show_chat_panel(
             .inner_margin(Margin::symmetric(12, 8))
             .show(ui, |ui| {
                 app.session_bar(ui, ctx);
+                        app.ai_controls(ui,ctx,frame,running);
                 ui.horizontal(|ui| {
                     if !running {
                         if let Some(pick) = segmented_control(
                             ui,
-                            &[(None, "当前照片"), (Some(Icon::Folder), "全图库")],
+                                &[(None,"当前照片"),(Some(Icon::Folder),"多张")],
                             usize::from(app.workspace_mode),
                         ) {
                             app.workspace_mode = pick == 1;
@@ -4268,7 +4604,7 @@ fn show_chat_panel(
                     } else {
                         ui.label(
                             egui::RichText::new(if app.workspace_mode {
-                                "全图库自主协作中"
+                                    "多张协作中"
                             } else {
                                 "当前照片精修中"
                             })
@@ -4524,10 +4860,8 @@ fn show_chat_panel(
                                         }
                                         let cresp = cresp.on_hover_cursor(egui::CursorIcon::PointingHand);
                                         if cresp.hovered() || cresp.clicked() {
-                                            let mut style = crec;
-                                            style.geometry = app.draft.geometry.clone();
-                                            let locks = app.active_photo.as_ref().map(|p| p.locks.as_slice()).unwrap_or_default();
-                                            let style = merge_preserving_locks(&app.draft, &style, locks);
+                                                    let locks=app.active_photo.as_ref().map(|p|p.locks.as_slice()).unwrap_or_default();
+                                                    let style=crate::recipe::rebase_candidate(app.guard.candidate_base.as_ref().unwrap_or(&app.draft),&crec,&app.draft,locks);
                                             if cresp.clicked() {
                                                 apply_cand = Some((idx, cname, style));
                                             } else {
@@ -4599,7 +4933,7 @@ fn show_chat_panel(
                             ui.add_space(5.0);
                             ui.label(
                                 egui::RichText::new(
-                                    "直接描述画面氛围、圈选局部区域，或附加参考图对齐影调。切到「全图库」可自动统筹整组照片。",
+                                    "直接描述画面氛围、圈选局部区域，或附加参考图对齐影调。切到「多张」可指定处理范围。",
                                 )
                                 .size(FONT_SM)
                                 .color(MUTED),
@@ -4789,7 +5123,8 @@ fn show_chat_panel(
             app.open_photo(pid, frame, true);
         }
         if let Some((idx, cname, crec)) = apply_cand {
-            app.last_ai_baseline = None;
+            if app.active_photo.as_ref().is_none_or(|p|Some(p.id)!=app.candidate_photo || matches!(p.state.as_str(),"已确认"|"跳过")){app.notify(ctx,"目标已变化或受保护");return;}
+            app.last_ai_baseline=None;
             app.draft = crec;
             app.draft_dirty = true;
             app.hist_dirty = true;
@@ -4801,7 +5136,8 @@ fn show_chat_panel(
                 app.notify(ctx, format!("已应用 {cname}，可撤销"));
             }
             app.sync_active_lut(frame);
-            app.update_histogram(ctx, frame, true);
+            app.reupload_inpainted_async(frame);
+            app.update_histogram(ctx,frame,true);
         }
     });
 
@@ -4895,7 +5231,7 @@ fn show_chat_panel(
                             ("分析题材并三方案择优", false),
                             ("通透风光增强层次", false),
                             ("自然人像提亮保质感", false),
-                            ("批量精修当前目录", true),
+                            ("批量精修选中照片", true),
                         ];
                         let chip_w = (inner_w - 6.0) * 0.5;
                         for pair in chips.chunks(2) {

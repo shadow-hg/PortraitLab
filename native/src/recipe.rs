@@ -268,6 +268,9 @@ pub struct Effects {
     pub portrait: Portrait,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub faces: std::collections::BTreeMap<u8, Portrait>,
+    /// Normalized source bounds, independent of crop and preview orientation.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub anchors: std::collections::BTreeMap<u8, [f32; 4]>,
     /// EV and OKLab chroma offsets, estimated from selected reference photos.
     pub skin_shift: [f32; 3],
     pub smart_denoise: f32,
@@ -287,6 +290,7 @@ impl Default for Effects {
             depth_haze: 0.0,
             portrait: Portrait::default(),
             faces: Default::default(),
+            anchors: Default::default(),
             skin_shift: [0.0; 3],
             smart_denoise: 0.0,
             micro_detail: 0.0,
@@ -553,6 +557,7 @@ pub struct Recipe {
     pub spots: Vec<SpotHeal>,
     /// Large-area object removal strokes (processed by LaMa ONNX or PatchMatch exemplar inpainting).
     pub inpaint_strokes: Vec<BrushStroke>,
+    #[serde(default, deserialize_with = "restore_layers")]
     pub layers: Vec<MaskLayer>,
 }
 
@@ -1601,11 +1606,12 @@ pub fn apply_manage_mask(
                 .get("maskId")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| anyhow::anyhow!("delete 缺少 maskId"))?;
-            let before = next.layers.len();
-            next.layers.retain(|l| l.id != mid);
-            if next.layers.len() == before {
-                bail!("找不到蒙版 maskId={mid}");
-            }
+            let at = next
+                .layers
+                .iter()
+                .position(|l| l.id == mid)
+                .ok_or_else(|| anyhow::anyhow!("未找到蒙版"))?;
+            next.layers.remove(at);
             Ok((next, format!("已删除蒙版 {mid}"), None))
         }
         "toggle" => {
@@ -1831,6 +1837,7 @@ pub fn apply_style_from(
     if has("effects") && !locked("effects") {
         out.effects = source.effects.clone();
         out.effects.faces = target.effects.faces.clone();
+        out.effects.anchors = target.effects.anchors.clone();
         out.effects.skin_shift = target.effects.skin_shift;
     }
     if has("look") && !locked("look") {
@@ -2016,6 +2023,7 @@ pub fn blend_preset_recipe(
         micro_detail: lerp_f32(base.effects.micro_detail, preset.effects.micro_detail, t),
         fabric: lerp_f32(base.effects.fabric, preset.effects.fabric, t),
         faces: base.effects.faces.clone(),
+        anchors: base.effects.anchors.clone(),
         skin_shift: base.effects.skin_shift,
     };
     // Preserve photo-specific crop/geometry/layers/spots/inpaint
@@ -2900,5 +2908,138 @@ mod tests {
         assert!(sp.get("geometry").is_some());
         assert!(sp.get("tone").is_none());
         assert!(sp.get("color").is_none());
+    }
+}
+
+/// Only the parameters the reference solver actually estimates participate.
+pub fn reference_match(target: &Recipe, solved: &Recipe, locks: &[String]) -> Recipe {
+    let mut r = target.clone();
+    r.tone.exposure = solved.tone.exposure;
+    r.tone.contrast = solved.tone.contrast;
+    r.tone.shadows = solved.tone.shadows;
+    r.tone.highlights = solved.tone.highlights;
+    r.wb = solved.wb.clone();
+    r.color.vibrance = solved.color.vibrance;
+    r.color.saturation = solved.color.saturation;
+    r.color.grading.shadows = solved.color.grading.shadows.clone();
+    r.color.grading.highlights = solved.color.grading.highlights.clone();
+    merge_preserving_locks(target, &r, locks)
+}
+pub fn reference_base(target: &Recipe) -> Recipe {
+    reference_match(target, &Recipe::default(), &[])
+}
+
+/// Three-way merge: a later manual change wins. Arrays (curves, masks) are indivisible.
+pub fn rebase_candidate(
+    base: &Recipe,
+    candidate: &Recipe,
+    now: &Recipe,
+    locks: &[String],
+) -> Recipe {
+    fn merge(
+        base: &serde_json::Value,
+        candidate: &serde_json::Value,
+        current: &mut serde_json::Value,
+    ) {
+        if candidate == base {
+            return;
+        }
+        if current == base {
+            *current = candidate.clone();
+            return;
+        }
+        if let (Some(before), Some(after), Some(now)) = (
+            base.as_object(),
+            candidate.as_object(),
+            current.as_object_mut(),
+        ) {
+            for (k, v) in after {
+                if let (Some(b), Some(n)) = (before.get(k), now.get_mut(k)) {
+                    merge(b, v, n);
+                }
+            }
+        }
+    }
+    let mut current = serde_json::json!(now);
+    merge(
+        &serde_json::json!(base),
+        &serde_json::json!(candidate),
+        &mut current,
+    );
+    let next = serde_json::from_value(current).unwrap_or_else(|_| now.clone());
+    merge_preserving_locks(now, &next, locks)
+}
+
+fn restore_layers<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Vec<MaskLayer>, D::Error> {
+    let mut layers = Vec::<MaskLayer>::deserialize(de)?;
+    let mut ids = std::collections::HashSet::new();
+    let mut enabled = 0;
+    for (index, l) in layers.iter_mut().enumerate() {
+        while l.id.is_empty() || !ids.insert(l.id.clone()) {
+            l.id = format!("{}~{}", l.id, index);
+        }
+        if l.enabled {
+            enabled += 1;
+            if enabled > crate::gpu::MAX_GPU_MASKS {
+                l.enabled = false;
+            }
+        }
+    }
+    Ok(layers)
+}
+
+impl Effects {
+    // Only accept a unique, high-overlap match. A missed detection cannot transfer
+    // one person's corrections to the next detector slot.
+    pub fn face_slot(&self, detected: u8, bounds: &[[f32; 4]]) -> Option<u8> {
+        let rect = bounds.get(detected.checked_sub(1)? as usize)?;
+        let mut matches = self
+            .anchors
+            .iter()
+            .filter(|(id, b)| self.faces.contains_key(id) && overlap(**b, *rect) > 0.55);
+        let (id, anchor) = matches.next()?;
+        if matches.next().is_some()
+            || bounds
+                .iter()
+                .filter(|b| overlap(**b, *anchor) > 0.55)
+                .count()
+                != 1
+        {
+            return None;
+        }
+        Some(*id)
+    }
+    pub fn bind_face(&mut self, face: u8, bounds: &[[f32; 4]]) -> Option<u8> {
+        let rect = *bounds.get(face.checked_sub(1)? as usize)?;
+        let key = self
+            .face_slot(face, bounds)
+            .or_else(|| (1..=u8::MAX).find(|i| !self.faces.contains_key(i)))?;
+        self.anchors.insert(key, rect);
+        Some(key)
+    }
+}
+fn overlap(a: [f32; 4], b: [f32; 4]) -> f32 {
+    let area = |r: [f32; 4]| (r[2] - r[0]).max(0.) * (r[3] - r[1]).max(0.);
+    let common = area([
+        a[0].max(b[0]),
+        a[1].max(b[1]),
+        a[2].min(b[2]),
+        a[3].min(b[3]),
+    ]);
+    common / (area(a) + area(b) - common).max(f32::EPSILON)
+}
+impl Recipe {
+    pub fn resolved_faces<'a>(&'a self, bounds: &[[f32; 4]]) -> std::borrow::Cow<'a, Self> {
+        if self.effects.faces.is_empty() {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let mut out = self.clone();
+        out.effects.faces.clear();
+        for face in 1..=bounds.len().min(FACE_LIMIT) as u8 {
+            if let Some(key) = self.effects.face_slot(face, bounds) {
+                out.effects.faces.insert(face, self.effects.faces[&key]);
+            }
+        }
+        std::borrow::Cow::Owned(out)
     }
 }

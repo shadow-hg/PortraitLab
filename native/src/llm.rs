@@ -1,4 +1,4 @@
-use crate::image_io::{encode_jpeg_base64, DecodedImage};
+use crate::image_io::encode_jpeg_base64;
 use crate::security::{is_loopback_url, scrub_secret, validate_provider_url, SafeDnsResolver};
 use anyhow::{bail, Context, Result};
 use futures_util::StreamExt;
@@ -200,6 +200,32 @@ pub struct TurnOutput {
 
 const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(75);
 const CONNECT_SEND_TIMEOUT: Duration = Duration::from_secs(90);
+
+// Rust port of Pi AI mapStopReason adapters. Unknown/absent terminal events
+// cannot authorize a photo write. See docs/pi-agent.md for the pinned upstream.
+fn map_stop(protocol: Protocol, reason: &str) -> FinishReason {
+    use Protocol::*;
+    match (protocol, reason) {
+        (OpenAiCompletions, "stop" | "end")
+        | (OpenAiResponses, "completed")
+        | (AnthropicMessages, "end_turn" | "stop_sequence")
+        | (GoogleGenerativeAi, "STOP") => FinishReason::Stop,
+        (OpenAiCompletions, "length")
+        | (AnthropicMessages, "max_tokens")
+        | (GoogleGenerativeAi, "CONTINUATION" | "MAX_TOKENS")
+        | (OpenAiResponses, "max_output_tokens") => FinishReason::Length,
+        (OpenAiCompletions, "tool_calls" | "function_call") | (AnthropicMessages, "tool_use") => {
+            FinishReason::ToolCalls
+        }
+        (OpenAiCompletions | OpenAiResponses, "content_filter")
+        | (AnthropicMessages, "refusal" | "sensitive")
+        | (
+            GoogleGenerativeAi,
+            "SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII" | "IMAGE_SAFETY",
+        ) => FinishReason::ContentFilter,
+        _ => FinishReason::Other,
+    }
+}
 
 /// Each probe, model listing or AI task owns a worker thread and Tokio runtime.
 /// Reuse connections within that task and pick up new proxy settings on the next one.
@@ -456,33 +482,30 @@ pub async fn list_models(cfg: &ProviderConfig, api_key: &str) -> Result<Vec<Stri
 /// streaming support, and tool schema acceptance (without touching user photos).
 pub async fn probe_connection(cfg: &ProviderConfig, api_key: &str) -> Result<String> {
     let stop = Arc::new(AtomicBool::new(false));
-    // Synthetic 16x16 color patch (red left, blue right) — never uses user photos
-    let mut rgba = Vec::with_capacity(16 * 16 * 4);
-    for _y in 0..16 {
-        for x in 0..16 {
-            if x < 8 {
-                rgba.extend_from_slice(&[220, 60, 60, 255]);
-            } else {
-                rgba.extend_from_slice(&[60, 100, 220, 255]);
-            }
+    // A fresh challenge prevents passing a vision probe by echoing the instruction.
+    let palette = [
+        ("red", [236, 20, 20, 255]),
+        ("green", [0, 214, 0, 255]),
+        ("blue", [0, 10, 245, 255]),
+        ("yellow", [255, 245, 0, 255]),
+    ];
+    let seed = uuid::Uuid::new_v4().as_u128() as usize;
+    let left = seed % 4;
+    let right = (left + 1 + (seed / 4) % 3) % 4;
+    let mut rgba = Vec::<u8>::new();
+    for _ in 0..128 {
+        for x in 0..192 {
+            rgba.extend(palette[if x < 96 { left } else { right }].1);
         }
     }
-    let img = DecodedImage::from_srgb_rgba8(16, 16, &rgba);
-    let b64 = encode_jpeg_base64(&img.to_srgb_rgba8(), 16, 16, 85)?;
+    let b64 = encode_jpeg_base64(&rgba, 192, 128, 95)?;
     let probe_tool = ToolSpec {
         name: "ping_test",
-        description: "Connectivity check tool (no side effects). Call only if asked.",
-        parameters: json!({
-            "type": "object",
-            "properties": {
-                "ok": {"type": "boolean"},
-                "box": {"type": ["array", "null"], "items": {"type": "number"}}
-            }
-        }),
+        description: "Return the two colors in the picture. No side effects.",
+        parameters: json!({"type":"object","properties":{"left":{"type":"string"},"right":{"type":"string"}},"required":["left","right"]}),
     };
     let msgs = vec![AgentMsg::User {
-        text: "This is a synthetic test patch. Reply with OK and mention whether you see red/blue."
-            .into(),
+        text:"Call ping_test with the two colors, left then right, in English lowercase. If tools are unavailable reply with just these two words.".into(),
         images_b64: vec![b64],
     }];
     let out = chat_turn(
@@ -498,13 +521,42 @@ pub async fn probe_connection(cfg: &ProviderConfig, api_key: &str) -> Result<Str
     if out.text.trim().is_empty() && out.tool_calls.is_empty() {
         bail!("接口已连接，但未收到模型回复或工具调用，请检查模型 ID 和接口协议");
     }
-    let stream_tag = if out.streamed { "流式✓" } else { "非流式" };
+    let call = out
+        .tool_calls
+        .iter()
+        .find(|c| c.name == "ping_test" && c.parse_error.is_none());
+    let pair = call.and_then(|c| {
+        Some((
+            c.arguments["left"].as_str()?,
+            c.arguments["right"].as_str()?,
+        ))
+    });
+    let expected = (palette[left].0, palette[right].0);
+    let vision = pair == Some(expected)
+        || out.text.trim().to_lowercase() == format!("{} {}", expected.0, expected.1);
+    let complete = matches!(
+        out.finish_reason,
+        FinishReason::Stop | FinishReason::ToolCalls
+    );
     Ok(format!(
-        "多模态连接成功 · {} ({} · {}) · 响应: {}",
-        cfg.model,
-        cfg.protocol.id(),
-        stream_tag,
-        out.text.trim().chars().take(50).collect::<String>()
+        "连接正常 · 视觉 {} · 工具 {} · {}",
+        if vision && complete {
+            "通过"
+        } else {
+            "未通过"
+        },
+        if pair.is_some() && complete {
+            "通过"
+        } else {
+            "未验证或参数错误"
+        },
+        if out.streamed && complete {
+            "流式通过"
+        } else if complete {
+            "非流式"
+        } else {
+            "回复不完整"
+        }
     ))
 }
 
@@ -877,13 +929,12 @@ async fn call_openai_completions(
             .pointer("/usage/total_tokens")
             .and_then(|u| u.as_u64())
             .unwrap_or(0);
-        let finish_reason = match v.pointer("/choices/0/finish_reason").and_then(|s| s.as_str()) {
-            Some("length") => FinishReason::Length,
-            Some("tool_calls") => FinishReason::ToolCalls,
-            Some("content_filter") => FinishReason::ContentFilter,
-            Some("stop") => FinishReason::Stop,
-            _ => if calls.is_empty() { FinishReason::Stop } else { FinishReason::ToolCalls },
-        };
+        let finish_reason = map_stop(
+            Protocol::OpenAiCompletions,
+            v.pointer("/choices/0/finish_reason")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+        );
         return Ok(TurnOutput {
             text,
             tool_calls: calls,
@@ -898,7 +949,7 @@ async fn call_openai_completions(
     let mut tc_acc: Vec<(String, String, String)> = Vec::new();
     let mut tokens = 0u64;
     let mut cached_tokens = 0u64;
-    let mut finish_reason = FinishReason::Stop;
+    let mut finish_reason = FinishReason::Other;
 
     read_sse_lines(resp, stop_flag, api_key, |line| {
         let Some(data) = line.strip_prefix("data:") else {
@@ -915,14 +966,11 @@ async fn call_openai_completions(
         if let Some(t) = v.pointer("/usage/total_tokens").and_then(|u| u.as_u64()) {
             tokens = t;
         }
-        if let Some(fr) = v.pointer("/choices/0/finish_reason").and_then(|s| s.as_str()) {
-            finish_reason = match fr {
-                "length" => FinishReason::Length,
-                "tool_calls" => FinishReason::ToolCalls,
-                "content_filter" => FinishReason::ContentFilter,
-                "stop" => FinishReason::Stop,
-                _ => FinishReason::Other,
-            };
+        if let Some(fr) = v
+            .pointer("/choices/0/finish_reason")
+            .and_then(|s| s.as_str())
+        {
+            finish_reason = map_stop(Protocol::OpenAiCompletions, fr);
         }
         if let Some(d) = v.pointer("/choices/0/delta/content").and_then(|s| s.as_str()) {
             if !d.is_empty() {
@@ -1097,6 +1145,9 @@ async fn call_openai_responses(
     if !ct.contains("text/event-stream") {
         let bytes = read_bounded_bytes(resp, stop_flag, api_key).await?;
         let v: Value = serde_json::from_slice(&bytes).context("解析 Responses 响应失败")?;
+        if !matches!(v["status"].as_str(), Some("completed" | "incomplete")) {
+            bail!("Responses 缺少明确的完成状态");
+        }
         return Ok(parse_responses_json(&v, on_delta));
     }
 
@@ -1302,6 +1353,13 @@ impl ResponsesSseAcc {
                     });
                 }
                 if let Some(resp_obj) = v.get("response") {
+                    if ev == "response.completed"
+                        && resp_obj["status"]
+                            .as_str()
+                            .is_some_and(|s| s != "completed")
+                    {
+                        bail!("响应状态冲突");
+                    }
                     if let Some(t) = resp_obj
                         .pointer("/usage/total_tokens")
                         .and_then(|u| u.as_u64())
@@ -1339,25 +1397,12 @@ impl ResponsesSseAcc {
     }
 
     fn finish(mut self) -> TurnOutput {
-        for (_, (id, name, args_s)) in self.pending_calls.drain() {
-            if !name.is_empty() && !self.tool_calls.iter().any(|c| c.id == id) {
-                let (arguments, parse_error) = parse_tool_args(&args_s);
-                self.tool_calls.push(ToolCall {
-                    id,
-                    name,
-                    arguments,
-                    parse_error,
-                    thought_signature: None,
-                });
-            }
+        // An overall completion cannot finalize an unfinished function item.
+        if !self.pending_calls.is_empty() {
+            self.tool_calls.clear();
+            self.finish_reason = Some(FinishReason::Other);
         }
-        let finish_reason = self.finish_reason.unwrap_or_else(|| {
-            if self.tool_calls.is_empty() {
-                FinishReason::Stop
-            } else {
-                FinishReason::ToolCalls
-            }
-        });
+        let finish_reason = self.finish_reason.unwrap_or(FinishReason::Other);
         TurnOutput {
             text: self.text,
             tool_calls: self.tool_calls,
@@ -1554,13 +1599,10 @@ async fn call_anthropic(
             + v.pointer("/usage/output_tokens")
                 .and_then(|u| u.as_u64())
                 .unwrap_or(0);
-        let finish_reason = match v.get("stop_reason").and_then(|s| s.as_str()) {
-            Some("max_tokens") => FinishReason::Length,
-            Some("tool_use") => FinishReason::ToolCalls,
-            Some("refusal") => FinishReason::ContentFilter,
-            Some("end_turn") | Some("stop_sequence") => FinishReason::Stop,
-            _ => if tool_calls.is_empty() { FinishReason::Stop } else { FinishReason::ToolCalls },
-        };
+        let finish_reason = map_stop(
+            Protocol::AnthropicMessages,
+            v["stop_reason"].as_str().unwrap_or(""),
+        );
         return Ok(TurnOutput {
             text,
             tool_calls,
@@ -1579,7 +1621,8 @@ async fn call_anthropic(
     let mut input_tokens = 0u64;
     let mut cached_tokens = 0u64;
     let mut output_tokens = 0u64;
-    let mut finish_reason = FinishReason::Stop;
+    let mut finish_reason = FinishReason::Other;
+    let mut message_stop = false;
 
     read_sse_lines(resp, stop_flag, api_key, |line| {
         let Some(data) = line.strip_prefix("data:") else {
@@ -1602,19 +1645,14 @@ async fn call_anthropic(
                     input_tokens = t;
                 }
             }
+            "message_stop" => message_stop = true,
             "message_delta" => {
                 cached_tokens = cached_tokens.max(cache_read_tokens(&v));
                 if let Some(t) = v.pointer("/usage/output_tokens").and_then(|u| u.as_u64()) {
                     output_tokens = t;
                 }
                 if let Some(sr) = v.pointer("/delta/stop_reason").and_then(|s| s.as_str()) {
-                    finish_reason = match sr {
-                        "max_tokens" => FinishReason::Length,
-                        "tool_use" => FinishReason::ToolCalls,
-                        "refusal" => FinishReason::ContentFilter,
-                        "end_turn" | "stop_sequence" => FinishReason::Stop,
-                        _ => FinishReason::Other,
-                    };
+                    finish_reason = map_stop(Protocol::AnthropicMessages, sr);
                 }
             }
             "content_block_start" => {
@@ -1683,20 +1721,8 @@ async fn call_anthropic(
     })
     .await?;
 
-    // Flush any unclosed tool_use blocks
-    let mut rem: Vec<_> = blocks.into_iter().collect();
-    rem.sort_by_key(|(idx, _)| *idx);
-    for (_, (id, name, raw_json)) in rem {
-        if !name.is_empty() {
-            let (arguments, parse_error) = parse_tool_args(&raw_json);
-            tool_calls.push(ToolCall {
-                id,
-                name,
-                arguments,
-                parse_error,
-                thought_signature: None,
-            });
-        }
+    if !message_stop || !blocks.is_empty() {
+        finish_reason = FinishReason::Other;
     }
 
     Ok(TurnOutput {
@@ -1898,7 +1924,7 @@ async fn call_gemini(
     let mut tokens = 0u64;
     let mut cached_tokens = 0u64;
     let mut call_seq = 0usize;
-    let mut finish_reason = FinishReason::Stop;
+    let mut finish_reason = FinishReason::Other;
 
     let mut consume_chunk = |v: &Value, on_delta: &mut dyn FnMut(&str)| -> Result<()> {
         if v.get("error").is_some() {
@@ -1915,14 +1941,7 @@ async fn call_gemini(
             .pointer("/candidates/0/finishReason")
             .and_then(|s| s.as_str())
         {
-            finish_reason = match fr {
-                "MAX_TOKENS" => FinishReason::Length,
-                "SAFETY" | "RECITATION" | "PROHIBITED_CONTENT" | "BLOCKLIST" => {
-                    FinishReason::ContentFilter
-                }
-                "STOP" => FinishReason::Stop,
-                _ => FinishReason::Other,
-            };
+            finish_reason = map_stop(Protocol::GoogleGenerativeAi, fr);
         }
         if let Some(parts) = v
             .pointer("/candidates/0/content/parts")
@@ -2162,6 +2181,20 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_tool_item_is_not_completed_by_response_event() {
+        let mut acc = ResponsesSseAcc::default();
+        for line in [
+            r#"data: {"type":"response.output_item.added","item":{"id":"fc_1","call_id":"c1","type":"function_call","name":"adjust","arguments":"{}"}}"#,
+            r#"data: {"type":"response.completed","response":{"output":[]}}"#,
+        ] {
+            acc.feed_line(line, &mut |_| {}).unwrap();
+        }
+        let out = acc.finish();
+        assert!(out.tool_calls.is_empty());
+        assert_eq!(out.finish_reason, FinishReason::Other);
+    }
+
+    #[test]
     fn responses_sse_parses_deltas_tool_calls_and_malformed_json_errors() {
         let mut acc = ResponsesSseAcc::default();
         let mut streamed = String::new();
@@ -2238,4 +2271,26 @@ mod tests {
         // No text-only DeepSeek chat preset remains in multimodal PRESETS
         assert!(PRESETS.iter().all(|p| p.model != "deepseek-chat"));
     }
+}
+
+#[test]
+fn partial_streams_and_non_terminal_reasons_cannot_complete() {
+    for p in Protocol::ALL {
+        assert_eq!(map_stop(*p, ""), FinishReason::Other);
+    }
+    for (p, token) in [
+        (Protocol::OpenAiCompletions, "length"),
+        (Protocol::AnthropicMessages, "max_tokens"),
+        (Protocol::GoogleGenerativeAi, "CONTINUATION"),
+        (Protocol::OpenAiResponses, "max_output_tokens"),
+    ] {
+        assert_eq!(map_stop(p, token), FinishReason::Length);
+    }
+    let mut acc = ResponsesSseAcc::default();
+    acc.feed_line(
+        r#"data: {"type":"response.output_text.delta","delta":"partial"}"#,
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(acc.finish().finish_reason, FinishReason::Other);
 }

@@ -344,7 +344,7 @@ pub fn install(
             )
         };
         if path.exists() {
-            if asset.verify(dir) || (i == 0 && dir.join("DirectML.dll").is_file()) {
+            if asset.verify(dir) || (i == 0 && trusted_custom(dir)) {
                 report(1.);
                 continue;
             }
@@ -464,4 +464,39 @@ mod scan_tests {
         std::fs::remove_dir(dir).unwrap();
         std::fs::remove_dir(root).unwrap();
     }
+}
+
+pub fn custom_digests(dir: &Path) -> Result<String> {
+    let rt = dir.join(RUNTIME.name);
+    let dml = dir.join("DirectML.dll");
+    ensure!(
+        rt.is_file() && !rt.is_symlink() && dml.is_file() && !dml.is_symlink(),
+        "自备运行库需要两个有效文件"
+    );
+    Ok(format!("{}\n{}", digest(&rt)?, digest(&dml)?))
+}
+pub fn trusted_custom(dir: &Path) -> bool {
+    let Ok(saved) = std::fs::read_to_string(dir.join(".portraitlab-trusted")) else {
+        return false;
+    };
+    custom_digests(dir).is_ok_and(|s| s == saved)
+}
+
+#[test]
+fn trust_covers_both_custom_runtime_files_and_expires_on_change() -> Result<()> {
+    let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join(RUNTIME.name), b"fixture")?;
+    assert!(custom_digests(&dir).is_err());
+    std::fs::write(dir.join("DirectML.dll"), b"fixture")?;
+    assert!(!trusted_custom(&dir));
+    std::fs::write(dir.join(".portraitlab-trusted"), custom_digests(&dir)?)?;
+    assert!(trusted_custom(&dir));
+    for name in ["DirectML.dll", RUNTIME.name] {
+        std::fs::write(dir.join(name), b"changed")?;
+        assert!(!trusted_custom(&dir));
+        std::fs::write(dir.join(name), b"fixture")?;
+    }
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
 }

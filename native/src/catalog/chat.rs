@@ -123,7 +123,8 @@ impl Session {
             let fact = match e.kind.as_str() {
                 "user" | "steer" => format!("用户 {}", excerpt(&e.text, 180)),
                 "commit" => format!(
-                    "已应用 {}",
+                    "照片 #{} 已应用 {}",
+                    e.photo_id.unwrap_or_default(),
                     excerpt(
                         &e.diff
                             .iter()
@@ -164,6 +165,24 @@ impl Session {
             let role = match e.kind.as_str() {
                 "user" | "steer" => "user",
                 "assistant" => "assistant",
+                "commit" => {
+                    out.push((
+                        "user".into(),
+                        format!(
+                            "[已保存记录 · 照片 #{}] {}",
+                            e.photo_id.unwrap_or_default(),
+                            excerpt(
+                                &e.diff
+                                    .iter()
+                                    .map(|(k, v)| format!("{k} {v}"))
+                                    .collect::<Vec<_>>()
+                                    .join("、"),
+                                600
+                            )
+                        ),
+                    ));
+                    continue;
+                }
                 _ => continue,
             };
             if role == "assistant" && out.is_empty() {

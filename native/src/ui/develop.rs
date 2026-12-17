@@ -4,7 +4,11 @@ use super::*;
 #[derive(Default)]
 pub(super) struct DevelopState {
     pub view_turn: u8,
+    pub bounds: Vec<[f32; 4]>,
+    pub full_attempt: Option<i64>,
+    pub full_rx: Option<mpsc::Receiver<(i64, Result<DecodedImage, String>)>>,
     pub crop_turn: u8,
+    pub crop_geo: crate::recipe::Geometry,
     pub crop_angle: f32,
     pub locate: bool,
     pub portrait_open: bool,
@@ -94,6 +98,11 @@ impl PortraitApp {
     }
     pub(super) fn rotate_crop(&mut self, steps: u8) {
         self.develop.crop_turn = (self.develop.crop_turn + steps) % 4;
+        let g = &mut self.develop.crop_geo;
+        for _ in 0..steps {
+            std::mem::swap(&mut g.flip_h, &mut g.flip_v);
+            (g.horizontal, g.vertical) = (-g.vertical, g.horizontal);
+        }
         self.crop_draft = rotate_box(self.crop_draft, steps);
         if steps % 2 == 1 {
             self.crop_aspect = self.crop_aspect.map(|a| 1. / a);
@@ -224,6 +233,125 @@ mod tests {
             if !wb {
                 assert_eq!(out.wb, rec.wb);
             }
+        }
+    }
+}
+
+impl DevelopState {
+    pub(super) fn stage_geometry(&self, r: &mut Recipe) {
+        rotate_recipe(r, self.crop_turn);
+        let turn = r.geometry.turn;
+        r.geometry = self.crop_geo.clone();
+        r.geometry.turn = turn;
+        r.geometry.rotate = self.crop_angle;
+    }
+}
+pub(super) fn reset_geometry(r: &mut Recipe) {
+    rotate_recipe(r, (4 - r.geometry.turn % 4) % 4);
+    r.geometry = Default::default();
+}
+impl PortraitApp {
+    pub(super) fn reset_crop_stage(&mut self) {
+        self.develop.crop_turn = (4 - self.draft.geometry.turn % 4) % 4;
+        self.develop.crop_angle = 0.;
+        self.develop.crop_geo = Default::default();
+        self.crop_draft = [0., 0., 1., 1.];
+        self.crop_aspect = None;
+    }
+}
+
+impl PortraitApp {
+    /// Promote the current source at inspection zoom. Never let an old decode replace a newer photo.
+    pub(super) fn inspect_pixels(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        if let Some(rx) = self.develop.full_rx.as_ref() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(70));
+            match rx.try_recv() {
+                Ok((pid, result)) => {
+                    self.develop.full_rx = None;
+                    if self.active_id != Some(pid) {
+                        return;
+                    }
+                    match result {
+                        Ok(image) => {
+                            self.active_decoded = Some(Arc::new(image));
+                            self.reupload_inpainted_async(frame);
+                        }
+                        Err(e) => self.notify(ctx, e),
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.develop.full_rx = None;
+                    self.notify(ctx, "原片加载失败，继续显示代理预览");
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self.view != ViewMode::Develop || self.decoding || self.zoom <= 1.02 {
+            return;
+        }
+        let (Some(photo), Some(img)) = (&self.active_photo, &self.active_decoded) else {
+            return;
+        };
+        if self.develop.full_attempt == Some(photo.id)
+            || img.orig_width <= img.width && img.orig_height <= img.height
+        {
+            return;
+        }
+        self.develop.full_attempt = Some(photo.id);
+        let cap = self.shared_gpu.0.limits().max_texture_dimension_2d;
+        if img.orig_width.max(img.orig_height) > cap {
+            self.notify(ctx, "原片超过当前设备上限 · 仅显示代理预览");
+            return;
+        }
+        let (id, path) = (photo.id, photo.disk_path().to_owned());
+        let (tx, rx) = mpsc::channel();
+        self.develop.full_rx = Some(rx);
+        std::thread::spawn(move || {
+            let result = decode_photo(&path, None)
+                .map_err(|e| e.to_string())
+                .and_then(|img| {
+                    if img.width.max(img.height) > cap {
+                        Err("原片超出设备限制".into())
+                    } else {
+                        Ok(img)
+                    }
+                });
+            let _ = tx.send((id, result));
+        });
+    }
+}
+
+#[test]
+fn geometry_preview_is_disposable_and_reset_restores_mask_points() {
+    let mut saved = Recipe::default();
+    saved.layers.push(MaskLayer {
+        center: [0.25, 0.75],
+        ..Default::default()
+    });
+    let mut stage = DevelopState {
+        crop_turn: 1,
+        crop_angle: -3.5,
+        ..Default::default()
+    };
+    stage.crop_geo.flip_v = true;
+    stage.crop_geo.horizontal = 15.0;
+    let mut preview = saved.clone();
+    stage.stage_geometry(&mut preview);
+    assert_eq!(saved.geometry, Default::default());
+    assert_eq!(preview.geometry.rotate, -3.5);
+    assert!(preview.geometry.flip_v);
+    assert_eq!(preview.geometry.horizontal, 15.0);
+    assert_eq!(preview.layers[0].center, [0.25, 0.25]);
+    reset_geometry(&mut preview);
+    assert_eq!(preview.geometry, saved.geometry);
+    let actual = &preview.layers[0];
+    let original = &saved.layers[0];
+    // Subtracting a normalized coordinate from one twice can round by an ULP.
+    for (a,b) in [(actual.start, original.start), (actual.end, original.end),
+                  (actual.center, original.center), (actual.radius, original.radius)] {
+        for (x,y) in a.into_iter().zip(b) {
+            assert!((x-y).abs()*16384.0 < 0.002);
         }
     }
 }

@@ -3,8 +3,7 @@ mod lifecycle;
 mod report;
 pub use lifecycle::{idle_seconds, set_idle_seconds, resident_models, release_models, shutdown_models};
 use crate::image_io::{
-    compute_aesthetic_stats, compute_histogram, linear_to_srgb, rasterize_brush_mask, srgb_to_linear,
-    DecodedImage,
+    compute_aesthetic_stats, compute_histogram, linear_to_srgb, srgb_to_linear, DecodedImage,
 };
 use crate::recipe::{BrushStroke, GradeWheel, Recipe};
 use half::f16;
@@ -42,6 +41,7 @@ pub fn onnx_last_error() -> Option<String> {
 pub struct OnnxPackStatus {
     pub models_dir: PathBuf,
     pub runtime_dll_found: bool,
+    pub custom_runtime: bool,
     pub portrait: bool,
     pub clothes: bool,
     pub depth_model: bool,
@@ -136,20 +136,26 @@ impl OnnxPackStatus {
     /// Request only the maps an edit uses. LaMa is independently invoked only
     /// for non-empty inpaint strokes. An idle timer governs session lifetime,
     /// not the lifetime of the computed maps uploaded for this photo.
-    pub fn for_edit(&self, recipe:&Recipe, analyze_faces:bool) -> Self {
-        use crate::recipe::{MaskKind,SemanticTarget};
-        let mut pack=self.clone();
-        let fx=&recipe.effects;
-        let mut portrait=analyze_faces || fx.portrait!=Default::default() ||
-            !fx.faces.is_empty() || fx.skin_shift!=[0.;3];
-        let mut depth=fx.lens_blur>0. || fx.depth_haze>0.;
-        let mut subject=false;
-        for layer in recipe.layers.iter().filter(|l|l.enabled && l.kind==MaskKind::Semantic){
-            match layer.semantic{
-                SemanticTarget::Skin => portrait=true,
-                SemanticTarget::DepthNear|SemanticTarget::DepthFar =>depth=true,
-                SemanticTarget::Subject|SemanticTarget::Background=>subject=true,
-                SemanticTarget::Sky=>(),
+    pub fn for_edit(&self, recipe: &Recipe, analyze_faces: bool) -> Self {
+        use crate::recipe::{MaskKind, SemanticTarget};
+        let mut pack = self.clone();
+        let fx = &recipe.effects;
+        let mut portrait = analyze_faces
+            || fx.portrait != Default::default()
+            || !fx.faces.is_empty()
+            || fx.skin_shift != [0.; 3];
+        let mut depth = fx.lens_blur > 0. || fx.depth_haze.abs() > 0.;
+        let mut subject = false;
+        for layer in recipe
+            .layers
+            .iter()
+            .filter(|l| l.enabled && l.kind == MaskKind::Semantic)
+        {
+            match layer.semantic {
+                SemanticTarget::Skin => portrait = true,
+                SemanticTarget::DepthNear | SemanticTarget::DepthFar => depth = true,
+                SemanticTarget::Subject | SemanticTarget::Background => subject = true,
+                SemanticTarget::Sky => (),
             }
         }
         pack.portrait &= portrait;
@@ -181,9 +187,15 @@ impl OnnxPackStatus {
         if let Some(dll)=out.resolve_dll_path(){
             // Preserve preconfigured DirectML installations. Never execute a
             // renamed wheel, HTML error page or a mismatched automatic DLL.
-            out.runtime_dll_found=dll.parent().is_some_and(|d|
-                RUNTIME.verify(d) || (d.join("DirectML.dll").is_file() && dll.is_file()));
-            if !out.runtime_dll_found {out.warnings.push("运行库版本不匹配，请使用下方说明中的 onnxruntime.dll".into());}
+            if let Some(d) = dll.parent() {
+                out.custom_runtime = !RUNTIME.verify(d);
+                out.runtime_dll_found = !out.custom_runtime || crate::models::trusted_custom(d);
+                if !out.runtime_dll_found {
+                    out.warnings.push(
+                        "未验证自备运行库，请核对来源后手动信任，或移走自备 DLL 后重新扫描".into(),
+                    );
+                }
+            }
         }
         for (i,bundle) in BUNDLES.iter().enumerate(){
             let mut count=0;
@@ -216,7 +228,7 @@ impl OnnxPackStatus {
         out
     }
 
-    fn resolve_dll_path(&self) -> Option<PathBuf> {
+    pub fn resolve_dll_path(&self) -> Option<PathBuf> {
         let in_models = self.models_dir.join("onnxruntime.dll");
         if in_models.exists() {
             return Some(in_models);
@@ -234,10 +246,18 @@ impl OnnxPackStatus {
         model_path: &Path,
     ) -> Result<&'a mut ort::session::Session, String> {
         if cache.env.is_none() {
-            let init_res = ort::init_from(dll_path)
-                .map_err(|e| format!("加载 onnxruntime.dll 失败: {e}"))?;
-            let dml = dll_path.with_file_name("DirectML.dll").is_file();
-            let init_res = if dml {init_res.with_execution_providers([ort::ep::DirectML::default().build()])} else {init_res};
+            let dir = dll_path.parent().ok_or("无法定位运行库目录")?;
+            if !crate::models::RUNTIME.verify(dir) && !crate::models::trusted_custom(dir) {
+                return Err("自备运行库未经确认或哈希已变化".into());
+            }
+            let init_res =
+                ort::init_from(dll_path).map_err(|e| format!("加载 onnxruntime.dll 失败: {e}"))?;
+            let dml = crate::models::trusted_custom(dir);
+            let init_res = if dml {
+                init_res.with_execution_providers([ort::ep::DirectML::default().build()])
+            } else {
+                init_res
+            };
             let env = init_res
                 .build()
                 .map_err(|e| format!("初始化 ONNX Runtime 环境失败: {e}"))?;
@@ -1055,8 +1075,8 @@ pub fn apply_inpaint_regions_with_onnx(
     let w = decoded.width as usize;
     let h = decoded.height as usize;
     // Rasterize strokes into a crisp mask matching aspect
-    let msize = 256u32;
-    let mask_low = rasterize_brush_mask(strokes, msize);
+    let msize = decoded.width.max(decoded.height).clamp(256, 2048);
+    let mask_low = crate::image_io::aspect_mask(strokes, msize, w as f32 / h as f32);
     let mut mask = vec![false; w * h];
     let mut soft = vec![0.0f32; w * h];
     let mut min_x = w;
@@ -1829,4 +1849,15 @@ mod tests {
                 < score_semantic_query("草地", &green_emb, "photo.jpg", "", "")
         );
     }
+}
+
+/// Similar composition alone is insufficient evidence of a burst.
+pub fn same_burst(a: &crate::catalog::PhotoRecord, b: &crate::catalog::PhotoRecord) -> bool {
+    a.folder == b.folder
+        && a.scene == b.scene
+        && a.mtime > 0
+        && a.mtime.abs_diff(b.mtime) <= 5
+        && a.meta.camera == b.meta.camera
+        && a.parent_id.is_none()
+        && b.parent_id.is_none()
 }

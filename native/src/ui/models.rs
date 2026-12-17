@@ -191,6 +191,7 @@ impl PortraitApp {
             }
         });
         ui.small("按需加载，关闭软件时全部释放。下载优先使用已校验的缓存，失败自动换源。");
+        ui.small("人脸解析的 BiSeNet 权重仅限非商业研究。商用前请核对各模型许可。");
         ui.collapsing("手动下载与文件命名",|ui|{
             ui.label("点击对应下载链接，将完整文件按下列名称放入此目录。点击「本地扫描」或重启即可配置。");
             ui.horizontal_wrapped(|ui|{
@@ -206,6 +207,28 @@ impl PortraitApp {
             source_links(ui,&crate::models::RUNTIME);
             ui.small("只使用可信来源。模型和 DLL 的校验值对应安装后的文件。");
         });
+        if self.onnx_status.custom_runtime || dir.join("DirectML.dll").is_file() {
+            ui.label("自备运行库 · 用户确认仅固定文件指纹，兼容性以实际推理为准");
+            if let Some(d) = self
+                .onnx_status
+                .resolve_dll_path()
+                .and_then(|p| p.parent().map(Path::to_owned))
+            {
+                ui.collapsing("核对运行库和 DirectML 的 SHA-256", |ui| {
+                    if let Ok(hashes) = crate::models::custom_digests(&d) {
+                        ui.monospace(&hashes);
+                        if ui.button("已核对来源，信任这两个文件").clicked() {
+                            match std::fs::write(d.join(".portraitlab-trusted"), hashes) {
+                                Ok(()) => self.scan_models(true),
+                                Err(e) => self.download_message = (e.to_string(), true),
+                            }
+                        }
+                    }
+                });
+            }
+        } else if ready {
+            ui.small("运行库 · 官方包 SHA-256 已核对");
+        }
         for e in &self.onnx_status.warnings {
             ui.colored_label(ERR, e);
         }

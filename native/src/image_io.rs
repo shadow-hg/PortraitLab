@@ -691,7 +691,17 @@ pub fn library_preview(path: &Path, limit: u32) -> Result<image::RgbaImage> {
         #[cfg(windows)]
         let (img, icc) = decode_via_wic(path, Some(limit))?;
         #[cfg(not(windows))]
-        let (img, icc) = (image::open(path)?.thumbnail(limit, limit), None::<Vec<u8>>);
+        let (img, icc) = {
+            let src = image::open(path)?;
+            (
+                if src.width().max(src.height()) > limit {
+                    src.thumbnail(limit, limit)
+                } else {
+                    src
+                },
+                None::<Vec<u8>>,
+            )
+        };
         if let Some(profile) = icc {
             let mut rgb = img.to_rgb32f();
             let mut values: Vec<_> = rgb.pixels().map(|p| p.0).collect();
@@ -942,6 +952,43 @@ pub fn unique_export_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
 }
 
 /// Inject raw EXIF segment into an encoded JPEG or PNG buffer via `img-parts` (zero re-compression!).
+// Rebuild a primary IFD only. Do not ship GPS, maker notes, serial numbers or embedded previews.
+fn delivery_exif(bytes: &[u8], w: u32, h: u32) -> Option<Vec<u8>> {
+    use exif::{experimental::Writer, Field, In, Tag, Value};
+    let src = exif::Reader::new().read_raw(bytes.to_vec()).ok()?;
+    let mut writer = Writer::new();
+    for tag in [
+        Tag::Make,
+        Tag::Model,
+        Tag::LensModel,
+        Tag::DateTimeOriginal,
+        Tag::FNumber,
+        Tag::ExposureTime,
+        Tag::PhotographicSensitivity,
+        Tag::FocalLength,
+    ] {
+        if let Some(field) = src.get_field(tag, In::PRIMARY) {
+            writer.push_field(field);
+        }
+    }
+    let fields = [
+        (Tag::Orientation, Value::Short(vec![1])),
+        (Tag::PixelXDimension, Value::Long(vec![w])),
+        (Tag::PixelYDimension, Value::Long(vec![h])),
+    ]
+    .map(|(tag, value)| Field {
+        tag,
+        ifd_num: In::PRIMARY,
+        value,
+    });
+    for f in &fields {
+        writer.push_field(f);
+    }
+    let mut data = std::io::Cursor::new(Vec::new());
+    writer.write(&mut data, true).ok()?;
+    Some(data.into_inner())
+}
+
 fn inject_exif_into_encoded(encoded: Vec<u8>, exif: &[u8]) -> Vec<u8> {
     if exif.is_empty() {
         return encoded;
@@ -957,6 +1004,14 @@ fn inject_exif_into_encoded(encoded: Vec<u8>, exif: &[u8]) -> Vec<u8> {
 }
 
 /// Crisp built-in 5x7 uppercase/ASCII bitmap glyph for zero-dependency export watermarks.
+pub fn watermark_supported(text: &str) -> bool {
+    text.trim().chars().count() <= 48
+        && text
+            .trim()
+            .chars()
+            .all(|c| c == ' ' || glyph_5x7(c) != [0; 7])
+}
+
 fn glyph_5x7(ch: char) -> [u8; 7] {
     match ch.to_ascii_uppercase() {
         'A' => [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
@@ -1091,6 +1146,8 @@ pub fn export_atomic_highbit(
     std::fs::create_dir_all(parent)?;
     let tmp = parent.join(format!(".portraitlab-exp-{}.tmp", uuid::Uuid::new_v4()));
 
+    let tags = source_exif.and_then(|s| delivery_exif(s, width, height));
+    let source_exif = tags.as_deref();
     let write_res = (|| -> Result<()> {
         match format.to_ascii_uppercase().as_str() {
             "PNG" => {
@@ -1099,14 +1156,19 @@ pub fn export_atomic_highbit(
                     let mut enc = image::codecs::png::PngEncoder::new(&mut png_buf);
                     let _ = enc.set_icc_profile(SRGB_ICC.to_vec());
                     if let Some(u16_rgba) = rgba16_srgb {
-                        let mut rgb16_be =
+                        let mut rgb16_native =
                             Vec::with_capacity((width as usize) * (height as usize) * 6);
                         for px in u16_rgba.chunks_exact(4) {
-                            rgb16_be.extend_from_slice(&px[0].to_be_bytes());
-                            rgb16_be.extend_from_slice(&px[1].to_be_bytes());
-                            rgb16_be.extend_from_slice(&px[2].to_be_bytes());
+                            rgb16_native.extend_from_slice(&px[0].to_ne_bytes());
+                            rgb16_native.extend_from_slice(&px[1].to_ne_bytes());
+                            rgb16_native.extend_from_slice(&px[2].to_ne_bytes());
                         }
-                        enc.write_image(&rgb16_be, width, height, image::ExtendedColorType::Rgb16)?;
+                        enc.write_image(
+                            &rgb16_native,
+                            width,
+                            height,
+                            image::ExtendedColorType::Rgb16,
+                        )?;
                     } else {
                         let mut rgb8 = Vec::with_capacity((width as usize) * (height as usize) * 3);
                         for px in rgba8.chunks_exact(4) {
@@ -1715,6 +1777,11 @@ pub fn sample_wb_eyedropper(img: &DecodedImage, source_uv: [f32; 2]) -> (f32, f3
 
 /// Rasterize vector brush strokes (`points`, `radius`, `erase`) into a soft `tex_size x tex_size` R8 mask.
 pub fn rasterize_brush_mask(strokes: &[BrushStroke], tex_size: u32) -> Vec<u8> {
+    aspect_mask(strokes, tex_size, 1.)
+}
+pub fn aspect_mask(strokes: &[BrushStroke], tex_size: u32, aspect: f32) -> Vec<u8> {
+    let ax = aspect.max(1.);
+    let ay = aspect.max(0.001).recip().max(1.);
     let n = tex_size as usize;
     let mut mask = vec![0.0f32; n * n];
     if strokes.is_empty() {
@@ -1771,7 +1838,7 @@ pub fn rasterize_brush_mask(strokes: &[BrushStroke], tex_size: u32) -> Vec<u8> {
                 let dy = y as f32 + 0.5 - cy;
                 for x in x0..=x1 {
                     let dx = x as f32 + 0.5 - cx;
-                    let d2 = dx * dx + dy * dy;
+                    let d2 = (dx * ax).powi(2) + (dy * ay).powi(2);
                     if d2 >= rad2 {
                         continue;
                     }
@@ -1796,7 +1863,8 @@ pub fn rasterize_brush_mask(strokes: &[BrushStroke], tex_size: u32) -> Vec<u8> {
                 let ay = seg[0][1] * nf;
                 let bx = seg[1][0] * nf;
                 let by = seg[1][1] * nf;
-                let dist = (bx - ax).hypot(by - ay);
+                let dist = ((bx - ax) * aspect.max(1.))
+                    .hypot((by - ay) * aspect.max(0.001).recip().max(1.));
                 let steps = ((dist / (rad * 0.25).max(1.0)).ceil() as usize).max(1);
                 for s in 0..=steps {
                     let t = s as f32 / steps as f32;

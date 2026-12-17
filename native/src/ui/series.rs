@@ -50,6 +50,9 @@ impl PortraitApp {
             return;
         }
         self.commit_draft_if_dirty("手动调整");
+        if self.draft_dirty {
+            return;
+        }
         let Some(id) = self.active_id else { return };
         let ids = self.selection_for_series();
         if !ids.contains(&id) || ids.len() < 2 {

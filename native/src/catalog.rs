@@ -451,6 +451,12 @@ impl Catalog {
                 recipe TEXT NOT NULL,
                 created INTEGER NOT NULL
             );
+CREATE TABLE IF NOT EXISTS removed(seq INTEGER PRIMARY KEY AUTOINCREMENT,pid INTEGER UNIQUE REFERENCES photos(id) ON DELETE CASCADE,batch TEXT);
+CREATE TABLE IF NOT EXISTS sync_errors(path TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS suggestions(pid INTEGER PRIMARY KEY REFERENCES photos(id) ON DELETE CASCADE,flag INTEGER,source TEXT);
+CREATE TABLE IF NOT EXISTS cull_undo(pid INTEGER PRIMARY KEY REFERENCES photos(id) ON DELETE CASCADE,flag INTEGER);
+CREATE TABLE IF NOT EXISTS fingerprints(cache_key TEXT PRIMARY KEY,digest TEXT NOT NULL);
+
             ",
         )?;
         // Forward-compatible migrations for existing catalog.db
@@ -526,9 +532,64 @@ impl Catalog {
         PathBuf::from(s)
     }
 
-    pub fn write_sidecar(disk_path: &Path, recipe: &Recipe, stars: u8, flag: i8, color_label: &str) {
-        if !disk_path.exists() {
-            return;
+    fn sync_sidecar(
+        &self,
+        disk_path: &Path,
+        recipe: &Recipe,
+        stars: u8,
+        flag: i8,
+        color_label: &str,
+    ) {
+        let path = disk_path.to_string_lossy();
+        if Self::write_sidecar(disk_path, recipe, stars, flag, color_label).is_err() {
+            let _ = self.conn.execute(
+                "INSERT OR IGNORE INTO sync_errors VALUES(?1)",
+                [path.as_ref()],
+            );
+        } else {
+            let _ = self
+                .conn
+                .execute("DELETE FROM sync_errors WHERE path=?1", [path.as_ref()]);
+        }
+    }
+    pub fn pending_sidecars(&self, retry: bool) -> usize {
+        if retry {
+            if let Ok(mut stmt) = self
+                .conn
+                .prepare("SELECT id FROM photos JOIN sync_errors USING(path)")
+            {
+                let ids: Vec<i64> = stmt
+                    .query_map([], |r| r.get(0))
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .collect();
+                for id in ids {
+                    if let Ok(p) = self.get_photo(id) {
+                        self.sync_sidecar(
+                            p.disk_path(),
+                            &p.recipe,
+                            p.stars,
+                            p.flag,
+                            &p.color_label,
+                        );
+                    }
+                }
+            }
+        }
+        self.conn
+            .query_row("SELECT count(*) FROM sync_errors", [], |r| r.get(0))
+            .unwrap_or_default()
+    }
+    pub fn write_sidecar(
+        disk_path: &Path,
+        recipe: &Recipe,
+        stars: u8,
+        flag: i8,
+        color_label: &str,
+    ) -> Result<()> {
+        if !disk_path.is_file() {
+            bail!("原片离线");
         }
         let sc = Self::sidecar_path(disk_path);
         let payload = serde_json::json!({
@@ -538,18 +599,13 @@ impl Catalog {
             "color_label": color_label,
             "recipe": recipe
         });
-        if let Ok(bytes) = serde_json::to_vec_pretty(&payload) {
-            let tmp = PathBuf::from(format!(
-                "{}.tmp.{}",
-                sc.to_string_lossy(),
-                &uuid::Uuid::new_v4().to_string()[..8]
-            ));
-            if std::fs::write(&tmp, &bytes).is_ok() {
-                if std::fs::rename(&tmp, &sc).is_err() {
-                    let _ = std::fs::remove_file(&tmp);
-                }
-            }
+        let tmp = sc.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4()));
+        let bytes = serde_json::to_vec_pretty(&payload)?;
+        let result = std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, &sc));
+        if result.is_err() {
+            let _ = std::fs::remove_file(tmp);
         }
+        Ok(result?)
     }
 
     pub fn read_sidecar(disk_path: &Path) -> Option<(Recipe, u8, i8, String)> {
@@ -570,7 +626,7 @@ impl Catalog {
     }
 
     #[cfg(test)]
-    fn import_path(&self, target: &Path) -> Result<(usize, usize)> {
+    pub(crate) fn import_path(&self, target: &Path) -> Result<(usize, usize)> {
         import::import_one(&self.root_dir, target)
     }
 
@@ -598,7 +654,7 @@ impl Catalog {
         let mut stmt = db.prepare(
             "SELECT id,path,name,folder,hash,raw,stars,flag,color_label,tags,scene,state,
                     review,rev,mtime,cull_score,cull_note,embed,copy_name,parent_id
-             FROM photos ORDER BY folder COLLATE NOCASE,name COLLATE NOCASE,id"
+             FROM photos WHERE id NOT IN (SELECT pid FROM removed) ORDER BY folder COLLATE NOCASE,name COLLATE NOCASE,id"
         )?;
         let rows = stmt.query_map([], |r| {
             let mut path: String = r.get(1)?;
@@ -658,7 +714,7 @@ impl Catalog {
 
     pub fn list_photos(&self) -> Result<Vec<PhotoRecord>> {
         let sql = format!(
-            "SELECT {} FROM photos ORDER BY folder COLLATE NOCASE, name COLLATE NOCASE, id",
+            "SELECT {} FROM photos WHERE id NOT IN (SELECT pid FROM removed) ORDER BY folder COLLATE NOCASE, name COLLATE NOCASE, id",
             Self::SELECT_COLS
         );
         let mut stmt = self.conn.prepare(&sql)?;
@@ -790,7 +846,7 @@ impl Catalog {
         let updated = self.get_photo(id)?;
         // Sync non-destructive .plab.json sidecar for master photos so recipes survive folder moves!
         if updated.parent_id.is_none() {
-            Self::write_sidecar(
+            self.sync_sidecar(
                 updated.disk_path(),
                 &updated.recipe,
                 updated.stars,
@@ -845,7 +901,7 @@ impl Catalog {
         )?;
         let updated = self.get_photo(id)?;
         if updated.parent_id.is_none() {
-            Self::write_sidecar(
+            self.sync_sidecar(
                 updated.disk_path(),
                 &updated.recipe,
                 updated.stars,
@@ -878,7 +934,7 @@ impl Catalog {
         )?;
         let updated = self.get_photo(id)?;
         if updated.parent_id.is_none() {
-            Self::write_sidecar(
+            self.sync_sidecar(
                 updated.disk_path(),
                 &updated.recipe,
                 updated.stars,
@@ -953,7 +1009,7 @@ impl Catalog {
         }
         let updated = self.get_photo(id)?;
         if updated.parent_id.is_none() && stars.is_some() {
-            Self::write_sidecar(
+            self.sync_sidecar(
                 updated.disk_path(),
                 &updated.recipe,
                 updated.stars,
@@ -1068,7 +1124,7 @@ impl Catalog {
         for pid in restored_pids {
             if let Ok(p) = self.get_photo(pid) {
                 if p.parent_id.is_none() {
-                    Self::write_sidecar(p.disk_path(), &p.recipe, p.stars, p.flag, &p.color_label);
+                    self.sync_sidecar(p.disk_path(), &p.recipe, p.stars, p.flag, &p.color_label);
                 }
             }
         }
@@ -1141,17 +1197,56 @@ impl Catalog {
     }
 
     pub fn remove_photo(&self, id: i64) -> Result<()> {
-        self.conn.execute("DELETE FROM photos WHERE id=?1", [id])?;
+        self.archive(&[id])
+    }
+    pub fn archive(&self, ids: &[i64]) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        let batch = uuid::Uuid::new_v4().to_string();
+        for id in ids {
+            tx.execute(
+                "INSERT OR IGNORE INTO removed(pid,batch) VALUES(?1,?2)",
+                params![id, batch],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn restore_removed(&self) -> Result<usize> {
+        Ok(self.conn.execute(
+            "DELETE FROM removed WHERE batch=(SELECT batch FROM removed ORDER BY seq DESC LIMIT 1)",
+            [],
+        )?)
+    }
+    pub fn archived_count(&self) -> usize {
+        self.conn
+            .query_row("SELECT COUNT(*) FROM removed", [], |r| r.get(0))
+            .unwrap_or_default()
+    }
+    pub fn remember_source(&self, key: &str, path: &Path) -> Result<()> {
+        if key.starts_with("idx_")
+            && !self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM fingerprints WHERE cache_key=?)",
+                [key],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            self.conn.execute(
+                "INSERT OR IGNORE INTO fingerprints VALUES(?,?)",
+                params![key, sha256_file(path)?],
+            )?;
+        }
         Ok(())
     }
 
     pub fn set_flag(&self, id: i64, flag: i8) -> Result<PhotoRecord> {
+        self.conn
+            .execute("DELETE FROM cull_undo WHERE pid=?", [id])?;
         let f = flag.clamp(-1, 1) as i64;
         self.conn
             .execute("UPDATE photos SET flag=?1 WHERE id=?2", params![f, id])?;
         let p = self.get_photo(id)?;
         if p.parent_id.is_none() {
-            Self::write_sidecar(p.disk_path(), &p.recipe, p.stars, p.flag, &p.color_label);
+            self.sync_sidecar(p.disk_path(), &p.recipe, p.stars, p.flag, &p.color_label);
         }
         Ok(p)
     }
@@ -1166,9 +1261,59 @@ impl Catalog {
         )?;
         let p = self.get_photo(id)?;
         if p.parent_id.is_none() {
-            Self::write_sidecar(p.disk_path(), &p.recipe, p.stars, p.flag, &p.color_label);
+            self.sync_sidecar(p.disk_path(), &p.recipe, p.stars, p.flag, &p.color_label);
         }
         Ok(p)
+    }
+
+    pub fn suggest_cull(&self, id: i64, score: f32, note: &str, flag: i8) -> Result<()> {
+        let label = match flag {
+            1 => "建议留用",
+            -1 => "建议淘汰",
+            _ => "建议复核",
+        };
+        let tx = self.conn.unchecked_transaction()?;
+        self.set_cull_info(id, score, &format!("{label} · {note}"), None)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO suggestions SELECT id,?1,hash FROM photos WHERE id=?2",
+            params![flag, id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn apply_suggestions(&self, visible: Option<&[i64]>) -> Result<usize> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut ids = Vec::new();
+        if let Some(list) = visible {
+            let mut update=tx.prepare("UPDATE photos SET flag=(SELECT flag FROM suggestions WHERE pid=id) WHERE id=?1 AND flag=0 AND stars=0 AND state NOT IN ('已确认','跳过') AND id NOT IN (SELECT pid FROM removed) AND EXISTS(SELECT 1 FROM suggestions WHERE pid=id AND source=hash AND flag!=0)")?;
+            for id in list {
+                if update.execute([id])? > 0 {
+                    if ids.is_empty() {
+                        tx.execute("DELETE FROM cull_undo", [])?;
+                    }
+                    tx.execute(
+                        "INSERT INTO cull_undo SELECT id,flag FROM photos WHERE id=?",
+                        [id],
+                    )?;
+                    ids.push(*id);
+                }
+            }
+        } else {
+            ids=tx.prepare("SELECT pid FROM cull_undo JOIN photos ON pid=id WHERE photos.flag=cull_undo.flag AND state NOT IN ('已确认','跳过')")?.query_map([],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            for id in &ids {
+                tx.execute("UPDATE photos SET flag=0 WHERE id=?", [id])?;
+            }
+            tx.execute("DELETE FROM cull_undo", [])?;
+        }
+        tx.commit()?;
+        for id in &ids {
+            if let Ok(p) = self.get_photo(*id) {
+                if p.parent_id.is_none() {
+                    self.sync_sidecar(p.disk_path(), &p.recipe, p.stars, p.flag, &p.color_label);
+                }
+            }
+        }
+        Ok(ids.len())
     }
 
     pub fn set_cull_info(
@@ -1188,7 +1333,7 @@ impl Catalog {
             )?;
             if let Ok(updated) = self.get_photo(id) {
                 if updated.parent_id.is_none() {
-                    Self::write_sidecar(
+                    self.sync_sidecar(
                         updated.disk_path(),
                         &updated.recipe,
                         updated.stars,
@@ -1278,7 +1423,14 @@ impl Catalog {
     pub fn relink_folder(&self, old_folder: &str, new_folder: &Path) -> Result<usize> {
         let norm_new = normalize_catalog_path(new_folder);
         let new_folder_s = norm_new.to_string_lossy().to_string();
-        let photos = self.list_photos()?;
+        let tx = self.conn.unchecked_transaction()?;
+        let photos: Vec<_> = tx
+            .prepare(&format!(
+                "SELECT {} FROM photos WHERE folder=? COLLATE NOCASE",
+                Self::SELECT_COLS
+            ))?
+            .query_map([old_folder], Self::map_row)?
+            .collect::<rusqlite::Result<_>>()?;
         let mut updated = 0usize;
         for p in photos {
             if !p.folder.eq_ignore_ascii_case(old_folder) {
@@ -1293,21 +1445,49 @@ impl Catalog {
             if !candidate.exists() {
                 continue;
             }
+            let digest = sha256_file(&candidate)?;
+            let expected = if p.hash.starts_with("idx_") {
+                if p.disk_path().is_file() {
+                    sha256_file(p.disk_path())?
+                } else {
+                    self.conn
+                        .query_row(
+                            "SELECT digest FROM fingerprints WHERE cache_key=?",
+                            [&p.hash],
+                            |r| r.get(0),
+                        )
+                        .optional()?
+                        .context("原片离线且缺少内容指纹，请先在原目录打开原片建立指纹")?
+                }
+            } else {
+                p.hash.clone()
+            };
+            if expected != digest {
+                bail!("同名文件内容不符 · {}，未更改目录", p.name);
+            }
+            let meta = candidate.metadata()?;
+            let mtime = meta
+                .modified()?
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as i64;
             let new_path = match p.path.split_once("#vc_") {
                 Some((_, suffix)) => format!("{}#vc_{suffix}", candidate.to_string_lossy()),
                 None => candidate.to_string_lossy().to_string(),
             };
-            if self
-                .conn
-                .execute(
-                    "UPDATE photos SET path=?1, folder=?2, issue='' WHERE id=?3",
-                    params![new_path, new_folder_s, p.id],
-                )
-                .is_ok()
-            {
-                updated += 1;
-            }
+            tx.execute(
+                "UPDATE sync_errors SET path=? WHERE path=?",
+                params![new_path, p.path],
+            )?;
+            updated += tx.execute(
+                "UPDATE photos SET path=?,folder=?,hash=?,size=?,mtime=?,issue='' WHERE id=?",
+                params![new_path, new_folder_s, digest, meta.len(), mtime, p.id],
+            )?;
         }
+        if updated == 0 {
+            bail!("新目录中没有可验证的原片");
+        }
+        tx.commit()?;
         Ok(updated)
     }
 
@@ -1568,3 +1748,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
+
+#[cfg(test)]
+mod regressions;

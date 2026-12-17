@@ -49,7 +49,7 @@ impl OnnxPackStatus {
             let keys=b.files.iter().map(|a|a.name.trim_end_matches(".onnx")).collect::<Vec<_>>();
             json!({"id":keys.join("+"),"name":b.title,"state":state,"use":uses[i].0,"fallback":uses[i].1})
         }).collect::<Vec<_>>();
-        json!({"runtimeReady":self.runtime_dll_found,"models":models})
+        json!({"runtimeReady":self.runtime_dll_found,"runtimeSource":if self.custom_runtime{"custom"}else if self.runtime_dll_found{"verified"}else{"missing"},"models":models})
     }
 
     pub(super) fn record_run(&self, name: &str, ok: bool) {

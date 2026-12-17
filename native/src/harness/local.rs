@@ -17,10 +17,10 @@ pub(super) fn removal_tool() -> ToolSpec {
     }
 }
 
-fn source_point([u, v]: [f32; 2], recipe: &Recipe, size: [u32; 2]) -> [f32; 2] {
+pub(super) fn source_point([u, v]: [f32; 2], recipe: &Recipe, size: [u32; 2]) -> [f32; 2] {
     let g = &recipe.geometry;
     let [x, y, w, h] = g.crop.unwrap_or([0., 0., 1., 1.]);
-    photo_uv_to_source_uv([x + u * w, y + v * h], g, size[0], size[1])
+    photo_uv_to_source_uv([x + u * w, y + v * h], recipe, size[0], size[1])
 }
 
 pub(super) fn remove(
@@ -62,26 +62,37 @@ pub(super) fn remove(
         vec![[x, y], [x + w, y], [x + w, y + h], [x, y + h]]
     };
     let mut outline = Vec::with_capacity(points.len());
-    for pt in points {
-        ensure!(
-            pt.iter().all(|v| (0.0..=1.0).contains(v)),
-            "消除区域超出照片范围"
-        );
-        if let Some([x, y, w, h]) = selection {
+    let samples = if recipe.optics.distortion.abs() > 0.01
+        || recipe.geometry.horizontal.abs() + recipe.geometry.vertical.abs() > 0.01
+    {
+        32
+    } else {
+        1
+    };
+    for (&p, &q) in points.iter().zip(points.iter().cycle().skip(1)) {
+        for n in 0..samples {
+            let t = n as f32 / samples as f32;
+            let pt = [p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t];
             ensure!(
-                pt[0] >= x - 1e-5
-                    && pt[0] <= x + w + 1e-5
-                    && pt[1] >= y - 1e-5
-                    && pt[1] <= y + h + 1e-5,
-                "消除范围应在用户圈选的区域内"
+                pt.iter().all(|v| (0.0..=1.0).contains(v)),
+                "消除区域超出照片范围"
             );
+            if let Some([x, y, w, h]) = selection {
+                ensure!(
+                    pt[0] >= x - 1e-5
+                        && pt[0] <= x + w + 1e-5
+                        && pt[1] >= y - 1e-5
+                        && pt[1] <= y + h + 1e-5,
+                    "消除范围应在用户圈选的区域内"
+                );
+            }
+            let mapped = source_point(pt, recipe, size);
+            ensure!(
+                mapped.iter().all(|v| (0.0..=1.0).contains(v)),
+                "指定区域超出原片范围"
+            );
+            outline.push(mapped);
         }
-        let mapped = source_point(pt, recipe, size);
-        ensure!(
-            mapped.iter().all(|v| (0.0..=1.0).contains(v)),
-            "指定区域超出原片范围"
-        );
-        outline.push(mapped);
     }
     let stroke = BrushStroke {
         points: outline,
@@ -270,4 +281,36 @@ mod tests {
         assert_eq!(result["subject"]["pct"], 100.);
         assert_eq!(result["clothing"]["pct"], 100.);
     }
+}
+
+pub(super) fn visible_map(
+    vm: &VisionMaps,
+    r: &Recipe,
+    size: [u32; 2],
+    w: u32,
+    h: u32,
+) -> VisionMaps {
+    let mut out = vm.clone();
+    out.width = w;
+    out.height = h;
+    out.rgba = vec![0; (w * h * 4) as usize];
+    for (i, px) in out.rgba.chunks_exact_mut(4).enumerate() {
+        let [x, y] = source_point(
+            [
+                ((i as u32 % w) as f32 + 0.5) / w as f32,
+                ((i as u32 / w) as f32 + 0.5) / h as f32,
+            ],
+            r,
+            size,
+        );
+        if !(0.0..1.).contains(&x) || !(0.0..1.).contains(&y) {
+            continue;
+        }
+        let off = (((y * vm.height as f32) as u32 * vm.width + (x * vm.width as f32) as u32) * 4)
+            as usize;
+        if let Some(p) = vm.rgba.get(off..off + 4) {
+            px.copy_from_slice(p);
+        }
+    }
+    out
 }

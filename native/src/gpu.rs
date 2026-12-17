@@ -1,4 +1,4 @@
-use crate::image_io::{rasterize_brush_mask, write_cube_lut_file, CubeLut, DecodedImage};
+use crate::image_io::{write_cube_lut_file, CubeLut, DecodedImage};
 use crate::recipe::{eval_monotone_curve, Geometry, MaskCombine, MaskKind, Recipe};
 use crate::vision::{
     apply_inpaint_regions_with_onnx, compute_vision_maps_oriented, OnnxPackStatus, VisionMaps,
@@ -8,6 +8,18 @@ use bytemuck::{Pod, Zeroable};
 use half::f16;
 use std::path::Path;
 use std::sync::Arc;
+
+pub fn photo_device(adapter: &wgpu::Adapter) -> wgpu::DeviceDescriptor<'static> {
+    let limits = adapter.limits();
+    wgpu::DeviceDescriptor {
+        label: Some("PortraitLab photo device"),
+        required_limits: wgpu::Limits {
+            max_texture_dimension_2d: limits.max_texture_dimension_2d.min(16384),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
 
 pub const MAX_GPU_MASKS: usize = 16;
 pub const MAX_GPU_SPOTS: usize = 32;
@@ -27,7 +39,13 @@ pub fn effective_dimensions(src_w: u32, src_h: u32, geom: &Geometry) -> (u32, u3
 }
 
 /// CPU twin of `photo_to_source_uv` so interactive WB Eyedropper samples the exact same pixel as the GPU!
-pub fn photo_uv_to_source_uv(photo_uv: [f32; 2], geom: &Geometry, src_w: u32, src_h: u32) -> [f32; 2] {
+pub fn photo_uv_to_source_uv(
+    photo_uv: [f32; 2],
+    recipe: &Recipe,
+    src_w: u32,
+    src_h: u32,
+) -> [f32; 2] {
+    let geom = &recipe.geometry;
     let (rot_w, rot_h) = if geom.turn % 2 == 1 {
         (src_h.max(1), src_w.max(1))
     } else {
@@ -35,6 +53,15 @@ pub fn photo_uv_to_source_uv(photo_uv: [f32; 2], geom: &Geometry, src_w: u32, sr
     };
     let aspect = (rot_w as f32 / rot_h as f32).max(0.05);
     let mut uv = photo_uv;
+    let k = recipe.optics.distortion / 100. * 0.22;
+    if k.abs() > 1e-4 {
+        let a = aspect.max(0.1);
+        let fit = 1. / (1. + k.max(0.) * (1. + a * a) * 0.35);
+        let x = (uv[0] - 0.5) * 2. * a * fit;
+        let y = (uv[1] - 0.5) * 2. * fit;
+        let factor = 1. + k * (x * x + y * y) * 0.35;
+        uv = [x * factor / a * 0.5 + 0.5, y * factor * 0.5 + 0.5];
+    }
     let vp = (geom.vertical / 100.0) * 0.22;
     let hp = (geom.horizontal / 100.0) * 0.22;
     if vp.abs() > 1e-4 || hp.abs() > 1e-4 {
@@ -574,6 +601,7 @@ struct GpuParams {
 @group(0) @binding(5) var blur_tex: texture_2d<f32>;
 @group(0) @binding(6) var brush_tex: texture_2d_array<f32>;
 @group(0) @binding(7) var sem_tex: texture_2d_array<f32>;
+@group(0) @binding(8) var original_tex: texture_2d<f32>;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -942,7 +970,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var raw_lin = sample_source_optics(suv);
 
     if (P.flags.w > 0.5 || (P.geom1.w > 0.0 && in.uv.x < P.geom1.w)) {
-        return finalize_output(lin_to_srgb(clamp(raw_lin, vec3<f32>(0.0), vec3<f32>(1.0))), view_uv);
+        let original = textureSampleLevel(original_tex,src_sampler,suv,0.0).rgb;
+        return finalize_output(lin_to_srgb(clamp(original, vec3<f32>(0.0), vec3<f32>(1.0))), view_uv);
     }
 
     // 0a. Pre-crop Optical Lens Vignette Correction in Linear Light
@@ -1448,7 +1477,9 @@ pub struct GpuPhotoResources {
     pub custom_lut_tex: Option<wgpu::Texture>,
     pub custom_lut_view: Option<wgpu::TextureView>,
     pub source_id: i64,
+    source_bounds: Vec<[f32; 4]>,
     pub source_size: (u32, u32),
+    original_view: Option<wgpu::TextureView>,
     pub source_tex: Option<wgpu::Texture>,
     pub source_view: Option<wgpu::TextureView>,
     pub blur_tex: Option<wgpu::Texture>,
@@ -1459,6 +1490,83 @@ pub struct GpuPhotoResources {
 }
 
 impl GpuPhotoResources {
+    fn check_size(&self, img: &DecodedImage, w: u32, h: u32) -> Result<()> {
+        let cap = self.device.limits().max_texture_dimension_2d;
+        anyhow::ensure!(
+            img.width.max(img.height).max(w).max(h) <= cap,
+            "原片 {}×{} 或输出 {}×{} 超过当前设备单边 {} 像素限制",
+            img.width,
+            img.height,
+            w,
+            h,
+            cap
+        );
+        Ok(())
+    }
+
+    // Keep the shader's global coordinates and blur kernels intact. Only copy
+    // completed rows in strips, so no seams and no frame-sized staging buffer.
+    fn read_rows(
+        &self,
+        tex: &wgpu::Texture,
+        w: u32,
+        h: u32,
+        bpp: u32,
+        mut row: impl FnMut(&[u8]),
+    ) -> Result<()> {
+        let stride = (w * bpp).div_ceil(256) * 256;
+        let cap = self.device.limits().max_buffer_size.min(32 * 1024 * 1024);
+        let rows = (cap / stride as u64).max(1).min(h as u64) as u32;
+        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("bounded photo readback"),
+            size: stride as u64 * rows as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        for top in (0..h).step_by(rows as usize) {
+            let count = rows.min(h - top);
+            let mut encoder = self.device.create_command_encoder(&Default::default());
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x: 0, y: top, z: 0 },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &readback,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(stride),
+                        rows_per_image: Some(count),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: w,
+                    height: count,
+                    depth_or_array_layers: 1,
+                },
+            );
+            self.queue.submit(Some(encoder.finish()));
+            let slice = readback.slice(..count as u64 * stride as u64);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |r| {
+                let _ = tx.send(r);
+            });
+            self.device.poll(wgpu::Maintain::Wait);
+            rx.recv()
+                .context("读取照片时中断")?
+                .context("显卡读回失败")?;
+            {
+                let map = slice.get_mapped_range();
+                for bytes in map.chunks_exact(stride as usize) {
+                    row(&bytes[..(w * bpp) as usize]);
+                }
+            }
+            readback.unmap();
+        }
+        Ok(())
+    }
     pub fn new(
         device: Arc<wgpu::Device>,
         queue: Arc<wgpu::Queue>,
@@ -1617,6 +1725,16 @@ impl GpuPhotoResources {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 8,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -1739,7 +1857,9 @@ impl GpuPhotoResources {
             custom_lut_tex: None,
             custom_lut_view: None,
             source_id: -1,
+            source_bounds: Vec::new(),
             source_size: (1, 1),
+            original_view: None,
             source_tex: None,
             source_view: None,
             blur_tex: None,
@@ -1767,7 +1887,13 @@ impl GpuPhotoResources {
         })
     }
 
-    fn upload_brush_masks_to(&self, tex: &wgpu::Texture, recipe: &Recipe) {
+    fn upload_brush_masks_to(&self, tex: &wgpu::Texture, recipe: &Recipe, (w, h): (u32, u32)) {
+        let aspect = w.max(1) as f32 / h.max(1) as f32;
+        let aspect = if recipe.geometry.turn % 2 == 0 {
+            aspect
+        } else {
+            aspect.recip()
+        };
         let mut active_slot = 0u32;
         for l in &recipe.layers {
             if !l.enabled {
@@ -1777,7 +1903,7 @@ impl GpuPhotoResources {
                 break;
             }
             if l.kind == MaskKind::Brush {
-                let data = rasterize_brush_mask(&l.strokes, BRUSH_TEX_SIZE);
+                let data = crate::image_io::aspect_mask(&l.strokes, BRUSH_TEX_SIZE, aspect);
                 self.queue.write_texture(
                     wgpu::TexelCopyTextureInfo {
                         texture: tex,
@@ -1973,6 +2099,7 @@ impl GpuPhotoResources {
     pub fn clear_source(&mut self) {
         self.source_id = -1;
         self.source_tex = None;
+        self.original_view = None;
         self.source_view = None;
         self.blur_tex = None;
         self.blur_view = None;
@@ -2027,7 +2154,14 @@ impl GpuPhotoResources {
         photo_id: i64,
         img: &DecodedImage,
         vmaps_opt: Option<&VisionMaps>,
+        original: Option<&DecodedImage>,
     ) {
+        self.original_view =
+            original.map(|img| self.upload_linear(img).create_view(&Default::default()));
+        let tex = self.upload_linear(img);
+        self.install_source(photo_id, img, vmaps_opt, tex);
+    }
+    fn upload_linear(&self, img: &DecodedImage) -> wgpu::Texture {
         let tex = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("active_photo_tex_f16"),
             size: wgpu::Extent3d {
@@ -2061,6 +2195,15 @@ impl GpuPhotoResources {
                 depth_or_array_layers: 1,
             },
         );
+        tex
+    }
+    fn install_source(
+        &mut self,
+        photo_id: i64,
+        img: &DecodedImage,
+        vmaps_opt: Option<&VisionMaps>,
+        tex: wgpu::Texture,
+    ) {
         let view = tex.create_view(&Default::default());
         let (btex, bview) = self.generate_gaussian_blur(&view, img.width, img.height);
         let owned_vm;
@@ -2072,6 +2215,7 @@ impl GpuPhotoResources {
             }
         };
         let (stex, sview) = self.upload_sem_tex(vm);
+        self.source_bounds = vm.face_bounds.clone();
         self.source_view = Some(view);
         self.source_tex = Some(tex);
         self.blur_tex = Some(btex);
@@ -2130,6 +2274,12 @@ impl GpuPhotoResources {
                     binding: 7,
                     resource: wgpu::BindingResource::TextureView(sem_view),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: wgpu::BindingResource::TextureView(
+                        self.original_view.as_ref().unwrap_or(src_view),
+                    ),
+                },
             ],
         }));
     }
@@ -2155,7 +2305,7 @@ impl GpuPhotoResources {
                 depth_or_array_layers: 1,
             },
         );
-        self.upload_brush_masks_to(&self.brush_tex, recipe);
+        self.upload_brush_masks_to(&self.brush_tex, recipe, self.source_size);
         self.queue
             .write_buffer(&self.params_buffer, 0, bytemuck::bytes_of(params));
     }
@@ -2176,9 +2326,9 @@ impl GpuPhotoResources {
             .custom_lut_view
             .as_ref()
             .unwrap_or(&self.identity_lut_view);
-        self.upload_brush_masks_to(&self.brush_tex, recipe);
+        self.upload_brush_masks_to(&self.brush_tex, recipe, self.source_size);
         let params = GpuParams::from_recipe(
-            recipe,
+            &recipe.resolved_faces(&self.source_bounds),
             self.source_size.0,
             self.source_size.1,
             false,
@@ -2300,6 +2450,10 @@ impl GpuPhotoResources {
                     binding: 7,
                     resource: wgpu::BindingResource::TextureView(sem_view),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: wgpu::BindingResource::TextureView(src_view),
+                },
             ],
         });
 
@@ -2318,16 +2472,6 @@ impl GpuPhotoResources {
             view_formats: &[],
         });
         let target_view = target_tex.create_view(&Default::default());
-
-        let unpadded_row = out_w * 4;
-        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let padded_row = unpadded_row.div_ceil(align) * align;
-        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("offscreen_readback_u8"),
-            size: (padded_row as u64) * (out_h as u64),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
 
         let mut encoder = self
             .device
@@ -2353,47 +2497,11 @@ impl GpuPhotoResources {
             pass.set_bind_group(0, &bg, &[]);
             pass.draw(0..4, 0..1);
         }
-        encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: &target_tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &readback,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(padded_row),
-                    rows_per_image: Some(out_h),
-                },
-            },
-            wgpu::Extent3d {
-                width: out_w,
-                height: out_h,
-                depth_or_array_layers: 1,
-            },
-        );
         self.queue.submit(Some(encoder.finish()));
-
-        let slice = readback.slice(..);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |r| {
-            let _ = tx.send(r);
-        });
-        self.device.poll(wgpu::Maintain::Wait);
-        rx.recv()
-            .context("照片处理已中断，请重试")?
-            .context("无法读取处理后的照片，请重试")?;
-
-        let mapped = slice.get_mapped_range();
-        let mut rgba = Vec::with_capacity((unpadded_row * out_h) as usize);
-        for row in 0..out_h as usize {
-            let start = row * padded_row as usize;
-            rgba.extend_from_slice(&mapped[start..start + unpadded_row as usize]);
-        }
-        drop(mapped);
-        readback.unmap();
+        let mut rgba = Vec::with_capacity(out_w as usize * out_h as usize * 4);
+        self.read_rows(&target_tex, out_w, out_h, 4, |bytes| {
+            rgba.extend_from_slice(bytes)
+        })?;
         Ok(rgba)
     }
 
@@ -2479,6 +2587,7 @@ impl GpuPhotoResources {
         show_uncropped: bool,
         onnx_pack: Option<&OnnxPackStatus>,
     ) -> Result<Vec<u8>> {
+        self.check_size(img, out_w, out_h)?;
         let cleaned;
         let effective_img = if !recipe.inpaint_strokes.is_empty() {
             cleaned = apply_inpaint_regions_with_onnx(img, &recipe.inpaint_strokes, onnx_pack);
@@ -2500,7 +2609,7 @@ impl GpuPhotoResources {
             &sem_view,
             effective_img.width,
             effective_img.height,
-            recipe,
+            &recipe.resolved_faces(&_vm.face_bounds),
             lut,
             out_w,
             out_h,
@@ -2527,7 +2636,7 @@ impl GpuPhotoResources {
         show_uncropped: bool,
     ) -> Result<Vec<u8>> {
         let brush_tex = Self::create_brush_tex(&self.device);
-        self.upload_brush_masks_to(&brush_tex, recipe);
+        self.upload_brush_masks_to(&brush_tex, recipe, (src_w, src_h));
         let brush_view = brush_tex.create_view(&wgpu::TextureViewDescriptor {
             dimension: Some(wgpu::TextureViewDimension::D2Array),
             ..Default::default()
@@ -2595,6 +2704,7 @@ impl GpuPhotoResources {
     ) -> Result<Vec<u16>> {
         let out_w = out_w.max(1);
         let out_h = out_h.max(1);
+        self.check_size(img, out_w, out_h)?;
         let cleaned;
         let effective_img = if !recipe.inpaint_strokes.is_empty() {
             cleaned = apply_inpaint_regions_with_onnx(img, &recipe.inpaint_strokes, onnx_pack);
@@ -2611,7 +2721,7 @@ impl GpuPhotoResources {
             maps.as_ref(),
         );
         let brush_tex = Self::create_brush_tex(&self.device);
-        self.upload_brush_masks_to(&brush_tex, recipe);
+        self.upload_brush_masks_to(&brush_tex, recipe, (img.width, img.height));
         let brush_view = brush_tex.create_view(&wgpu::TextureViewDescriptor {
             dimension: Some(wgpu::TextureViewDimension::D2Array),
             ..Default::default()
@@ -2665,7 +2775,7 @@ impl GpuPhotoResources {
         let curve_view = curve_tex.create_view(&Default::default());
 
         let params = GpuParams::from_recipe(
-            recipe,
+            &recipe.resolved_faces(&_vm.face_bounds),
             img.width,
             img.height,
             false,
@@ -2722,6 +2832,10 @@ impl GpuPhotoResources {
                     binding: 7,
                     resource: wgpu::BindingResource::TextureView(&sem_view),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: wgpu::BindingResource::TextureView(&src_view),
+                },
             ],
         });
 
@@ -2740,16 +2854,6 @@ impl GpuPhotoResources {
             view_formats: &[],
         });
         let target_view = target_tex.create_view(&Default::default());
-
-        let unpadded_row = out_w * 8;
-        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let padded_row = unpadded_row.div_ceil(align) * align;
-        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("offscreen_readback_f16"),
-            size: (padded_row as u64) * (out_h as u64),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
 
         let mut encoder = self
             .device
@@ -2775,52 +2879,13 @@ impl GpuPhotoResources {
             pass.set_bind_group(0, &bg, &[]);
             pass.draw(0..4, 0..1);
         }
-        encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: &target_tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &readback,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(padded_row),
-                    rows_per_image: Some(out_h),
-                },
-            },
-            wgpu::Extent3d {
-                width: out_w,
-                height: out_h,
-                depth_or_array_layers: 1,
-            },
-        );
         self.queue.submit(Some(encoder.finish()));
-
-        let slice = readback.slice(..);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |r| {
-            let _ = tx.send(r);
-        });
-        self.device.poll(wgpu::Maintain::Wait);
-        rx.recv()
-            .context("16 位照片导出已中断，请重试")?
-            .context("无法读取处理后的 16 位照片，请重试")?;
-
-        let mapped = slice.get_mapped_range();
-        let mut out_u16 = Vec::with_capacity((out_w as usize) * (out_h as usize) * 4);
-        for row in 0..out_h as usize {
-            let start = row * padded_row as usize;
-            let row_slice: &[u16] =
-                bytemuck::cast_slice(&mapped[start..start + unpadded_row as usize]);
-            for &bits in row_slice {
-                let v = f16::from_bits(bits).to_f32().clamp(0.0, 1.0);
-                out_u16.push((v * 65535.0 + 0.5) as u16);
+        let mut out_u16 = Vec::with_capacity(out_w as usize * out_h as usize * 4);
+        self.read_rows(&target_tex, out_w, out_h, 8, |bytes| {
+            for &bits in bytemuck::cast_slice::<u8, u16>(bytes) {
+                out_u16.push((f16::from_bits(bits).to_f32().clamp(0., 1.) * 65535. + 0.5) as u16);
             }
-        }
-        drop(mapped);
-        readback.unmap();
+        })?;
         Ok(out_u16)
     }
 
@@ -2903,6 +2968,12 @@ pub struct HeadlessGpu {
 }
 
 impl HeadlessGpu {
+    pub fn face_bounds(&self) -> &[[f32; 4]] {
+        self.cached
+            .as_ref()
+            .map(|c| c.vmaps.face_bounds.as_slice())
+            .unwrap_or_default()
+    }
     pub fn from_shared(device: Arc<wgpu::Device>, queue: Arc<wgpu::Queue>) -> Self {
         Self {
             res: GpuPhotoResources::new(device, queue, wgpu::TextureFormat::Rgba8Unorm),
@@ -2932,14 +3003,9 @@ impl HeadlessGpu {
             }))
         })
         .ok_or_else(|| anyhow::anyhow!("无法处理照片，请检查显卡驱动是否已正确安装"))?;
-        let (device, queue) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: Some("PortraitLab Image Processing"),
-                ..Default::default()
-            },
-            None,
-        ))
-        .context("无法开始处理照片，请更新显卡驱动后重试")?;
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&photo_device(&adapter), None))
+                .context("无法开始处理照片，请更新显卡驱动后重试")?;
         Ok(Self {
             res: GpuPhotoResources::new(
                 Arc::new(device),
@@ -2966,7 +3032,8 @@ impl HeadlessGpu {
         show_uncropped: bool,
         onnx_pack: Option<&OnnxPackStatus>,
     ) -> Result<(Vec<u8>, VisionMaps)> {
-        let maps=onnx_pack.map(|p|p.for_edit(recipe,true));
+        self.res.check_size(img, out_w, out_h)?;
+        let maps = onnx_pack.map(|p| p.for_edit(recipe, true));
         let key = (
             photo_id,
             img.width,
@@ -3012,7 +3079,7 @@ impl HeadlessGpu {
             &c.sem_view,
             img.width,
             img.height,
-            recipe,
+            &recipe.resolved_faces(&c.vmaps.face_bounds),
             lut,
             out_w,
             out_h,

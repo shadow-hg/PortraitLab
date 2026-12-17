@@ -171,6 +171,7 @@ fn main() -> eframe::Result<()> {
                 ..Default::default()
             },
             power_preference: wgpu::PowerPreference::HighPerformance,
+            device_descriptor: Arc::new(gpu::photo_device),
             ..Default::default()
         }),
         ..Default::default()

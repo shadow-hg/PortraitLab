@@ -1,3 +1,5 @@
+pub mod pi;
+use pi::{Mode, Policy};
 mod local;
 use crate::catalog::{Catalog, EditActor, PhotoRecord};
 use crate::gpu::{effective_dimensions, HeadlessGpu};
@@ -38,11 +40,11 @@ pub const SYSTEM_PROMPT: &str = "\
    - 基础影调与白平衡：优先用 eyedropper_wb（点选画面中性灰点）或 temperature/tint 建立准确白平衡，再建立全局曝光/反差/高光阴影层次；也可调用 list_presets + apply_preset（支持 0..100% 强度混合）作为高质量风格起点；
    - 精细色彩与质感：使用 OKLab 8 色带 HSL、相机校准（calibration）、三路色彩分级、无光晕纹理/清晰度/去朦胧、胶片红晕（halation）/柔焦泛光（orton_glow）/景深虚化（lens_blur）/频率分离平滑（skin_smooth）；
    - 局部蒙版：优先使用语义/深度蒙版（sky/subject/skin/background/depth_near/depth_far）及物理蒙版（gradient/radial/luminance/color_range，支持 normal/intersect/subtract 布尔合成），并可用 manage_mask 删除、开关、重排或预览红色蒙版覆盖图核查边缘；所有局部坐标统一为当前画布归一化 view_uv [0..1]。
-3. 常规修图直接完成调整，不等待用户选择。仅在用户需要多个方向时调用 propose_three_looks。用自然段或短列表简述调整和画面变化，不使用 Markdown 表格。用分析照片、调整曝光、调整白平衡等日常表达，不向用户展示内部编号、工具代码或图形引擎名称。
+3. 严格遵守本轮授权模式和工具清单。仅在用户需要多个方向时调用 propose_three_looks。用自然段或短列表简述画面依据、变化和下一步。
 4. 【题材护栏与五维美学自检】（每次返回 BEFORE|AFTER 后核查）：
    人像精修使用 adjust(region='global')，face_id=0 通用。单独处理某人时，根据 visibleFaces 的位置选择原有 face_id，裁切、旋转或翻转后不要重新编号。根据实际情况选用 skin_smooth、pore_keep、blemish、dodge_burn、shine、skin_even、redness、skin_light、under_eye、eye_enhance、sclera、teeth_whiten、fill_light。保留痣、雀斑及原有肤色，勿擅自美白或改变构图。smart_denoise 是智能降噪，micro_detail 增强纹理，fabric 减轻衣物褶皱。缺模型时告知在设置下载，不声称已生效。
-   全图库模式仅在明确要求且已选多张时调用 process_selection，focus 景深合成、hdr 曝光融合、denoise 多帧降噪、match_skin 组照肤色。合成经检查后提交当前照片，肤色匹配按主选照片直接批量应用。没有选中来源时说明需要先在图库多选。
-   ① 人像防塑料感护栏：检测到皮肤时，全局 clarity 建议 ≤ 12、dehaze ≤ 15、skin_smooth ≤ 35、orange 饱和度克制，必要时调用 inspect_region 100% 检查肤质与接缝；
+   多张模式仅在明确要求且已选多张时调用 process_selection，focus 景深合成、hdr 曝光融合、denoise 多帧降噪、match_skin 组照肤色。合成经检查后提交当前照片，肤色匹配按主选照片直接批量应用。没有选中来源时说明需要先在图库多选。
+   ① 人像防塑料感护栏：检测到皮肤时，全局 clarity 建议 ≤ 12、dehaze ≤ 15、skin_smooth ≤ 35、orange 饱和度克制，必要时调用 inspect_region 按返回尺寸和采样比例检查肤质与接缝；
    ② 肤色矢量轴：人像尽量将 skinHueDeltaDeg 保持在 ±6° 内，避免偏黄绿或过度发粉洋红；
    ③ 高光/暗部层次：高光自然滚落不死白、暗部通透有细节（关注 clippedHighPct / clippedLowPct）；
    ④ 主体分离度：结合 subjectVsBgEV 与 centerVsEdgeEV 引导视线聚焦主体；
@@ -57,10 +59,11 @@ pub enum HarnessEvent {
     Assistant(String),
     Preview {
         photo_id: i64,
+        base: Recipe,
         recipe: Recipe,
     },
     /// Three candidate looks proposed by AI during 2x2 visual tournament (name, recipe).
-    Candidates(i64, Vec<(String, Recipe)>),
+    Candidates(i64, Recipe, Vec<(String, Recipe)>),
     Committed {
         photo_id: i64,
         photo_name: String,
@@ -86,6 +89,8 @@ pub enum HarnessEvent {
 }
 
 pub struct HarnessRequest {
+    pub policy: Policy,
+    pub scope_ids: Vec<i64>,
     pub catalog_root: PathBuf,
     pub shared_gpu: Option<(Arc<wgpu::Device>, Arc<wgpu::Queue>)>,
     pub cfg: ProviderConfig,
@@ -269,7 +274,7 @@ pub fn harness_tools(workspace_mode: bool) -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "inspect_region",
-            description: "Render a 100% full-resolution crop of post-crop normalized box {x,y,w,h} in [0,1] to inspect fine details.",
+            description: "Render a sampled detail crop (check returned dimensions and scale) of post-crop normalized box {x,y,w,h} in [0,1] to inspect fine details.",
             parameters: json!({
                 "type":"object",
                 "properties":{
@@ -459,7 +464,7 @@ pub fn harness_tools(workspace_mode: bool) -> Vec<ToolSpec> {
             },
             ToolSpec {
                 name: "list_photos",
-                description: "Search photos in the local catalog by folder name/key, query, edited flag, state, or minStars.",
+                description: "Search photos in the local catalog by exact folderKey (pass as folder), query, edited flag, state, or minStars.",
                 parameters: json!({
                     "type":"object",
                     "properties":{
@@ -502,26 +507,27 @@ pub fn harness_tools(workspace_mode: bool) -> Vec<ToolSpec> {
             },
             ToolSpec {
                 name: "sync_style",
-                description: "Apply a perfected sourcePhotoId style to targetPhotoIds in one batch with optional per-photo relative exposure/WB metering. Protects confirmed/skipped/locked photos.",
+                description: "Apply a perfected sourcePhotoId style to targetPhotoIds in one batch with opt-in per-photo exposure metering (meter requires tone). Protects confirmed/skipped/locked photos.",
                 parameters: json!({
                     "type":"object",
                     "properties":{
                         "sourcePhotoId":{"type":"integer"},
-                        "targetPhotoIds":{"type":"array","items":{"type":"integer"}},
+                        "targetPhotoIds":{"type":"array","minItems":1,"maxItems":500,"uniqueItems":true,"items":{"type":"integer"}},
                         "meter":{"type":"boolean"},
-                        "include":{"type":"array","items":{"type":"string"}}
+                        "include":{"type":"array","items":{"type":"string","enum":["tone","whiteBalance","color","detail","optics","effects","look"]}}
                     },
                     "required":["sourcePhotoId","targetPhotoIds"]
                 }),
             },
             ToolSpec {
                 name: "auto_cull_library",
-                description: "Run local AI Culling (focus sharpness, exposure health, perceptual dHash burst deduplication) on target photos or active folder, marking Picks (flag=1) and Rejects (flag=-1).",
+                description: "Suggest picks and rejects by sharpness, exposure and burst similarity. Does not change flags. Use exact folderKey as folder. Continue with nextOffset until null.",
                 parameters: json!({
                     "type":"object",
                     "properties":{
                         "folder":{"type":"string"},
-                        "limit":{"type":"integer"}
+                        "limit":{"type":"integer","minimum":1,"maximum":300},
+                        "offset":{"type":"integer","minimum":0}
                     }
                 }),
             },
@@ -631,35 +637,18 @@ fn is_mutating_tool(name: &str) -> bool {
             | "set_photo_meta"
             | "sync_style"
             | "process_selection"
+            | "cluster_batch_sync"
             | "auto_cull_library"
     )
 }
 
 /// Compact the conversation history before the next model call.
 /// 1) Prunes old base64 tool images beyond `keep_recent_tool_imgs`.
-/// 2) Once a `Before|After` preview exists in tool results, drops the redundant initial raw photo from the first User message
-///    (while preserving any attached Reference photo!).
+/// 2) Keep the full target and the reference while inspecting local crops.
 /// 3) Compacts bulky older `ToolResult` JSON payloads beyond the most recent 4 tool calls to prevent token explosion!
 fn compact_context(messages: &mut [AgentMsg], keep_recent_tool_imgs: usize, has_reference: bool) {
     prune_old_images(messages, keep_recent_tool_imgs);
-    // If at least one tool preview image is present, drop redundant initial raw target image from User turn (keep reference!)
-    let has_tool_preview = messages
-        .iter()
-        .any(|m| matches!(m, AgentMsg::ToolResult { image_b64: Some(_), .. }));
-    if has_tool_preview {
-        for msg in messages.iter_mut() {
-            if let AgentMsg::User { images_b64, .. } = msg {
-                if !images_b64.is_empty() {
-                    if has_reference {
-                        images_b64.truncate(1);
-                    } else {
-                        images_b64.clear();
-                    }
-                    break;
-                }
-            }
-        }
-    }
+    let _ = has_reference;
     // Compact older bulky JSON tool outputs (keep most recent 4 full)
     let mut kept_full_text = 0usize;
     for msg in messages.iter_mut().rev() {
@@ -692,7 +681,13 @@ fn compact_context(messages: &mut [AgentMsg], keep_recent_tool_imgs: usize, has_
 fn prune_old_images(messages: &mut [AgentMsg], keep_recent_tool_imgs: usize) {
     let mut kept_tool = 0usize;
     for msg in messages.iter_mut().rev() {
-        if let AgentMsg::ToolResult { image_b64, .. } = msg {
+        if let AgentMsg::ToolResult {
+            image_b64, name, ..
+        } = msg
+        {
+            if name == "open_photo" {
+                continue;
+            }
             if image_b64.is_some() {
                 if kept_tool < keep_recent_tool_imgs {
                     kept_tool += 1;
@@ -738,6 +733,9 @@ fn clear_all_images(messages: &mut [AgentMsg], keep_reference: bool) {
 }
 
 struct WorkerState {
+    bounds: Vec<[f32; 4]>,
+    scope: HashSet<i64>,
+    policy: Policy,
     catalog: Catalog,
     gpu: HeadlessGpu,
     onnx_status: Option<OnnxPackStatus>,
@@ -837,11 +835,8 @@ impl WorkerState {
         )?;
         let stats = compute_histogram(&rgba);
         // Restrict skin I-Line calculation to semantic skin pixels when skin is detected (zero false wood/wall warnings!)
-        let skin_mask = if vm.stats.skin_pct >= 1.0 {
-            Some((vm.rgba.as_slice(), vm.width, vm.height))
-        } else {
-            None
-        };
+        let visible = local::visible_map(&vm, recipe, [src.width, src.height], out_w, out_h);
+        let skin_mask = Some((visible.rgba.as_slice(), out_w, out_h));
         let aes = compute_aesthetic_stats_with_skin_mask(&rgba, out_w, out_h, skin_mask);
         // Keep a lightweight baseline while the analysis preview is still available.
         // Re-rendering it after the edit would evict the new source and repeat inference.
@@ -852,8 +847,16 @@ impl WorkerState {
             let key = serde_json::to_string(&recipe.geometry)?;
             self.before_rgba_cache = Some((row.id, w, h, key, letterbox_rgba(&rgba, out_w, out_h, w, h)));
         }
-        let mut live_sem = compute_semantic_stats_on_rgba(&rgba, out_w, out_h, &vm);
-        live_sem.regions = Some(local::regions(&vm,recipe,[src.width,src.height]));
+        let mut live_sem = compute_semantic_stats_on_rgba(&rgba, out_w, out_h, &visible);
+        live_sem.regions = Some(local::regions(&vm, recipe, [src.width, src.height]));
+        if row.id == self.active_row.id {
+            self.bounds = vm.face_bounds.clone();
+        }
+        live_sem.face_count = live_sem
+            .regions
+            .as_ref()
+            .and_then(|r| r["visibleFaces"].as_array())
+            .map_or(0, |a| a.len() as u8);
         Ok((rgba, out_w, out_h, stats, aes, live_sem, vm))
     }
 
@@ -999,7 +1002,13 @@ impl WorkerState {
         warnings
     }
 
-    fn render_region(&mut self, x: f32, y: f32, w: f32, h: f32) -> Result<(String, HistogramStats)> {
+    fn render_region(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+    ) -> Result<(String, HistogramStats, Value)> {
         let row = self.active_row.clone();
         let src = crate::stack::decode(&self.catalog,&row,self.draft.stack.as_ref(),None,&self.stop_flag)?;
         let (eff_w, eff_h) = effective_dimensions(src.width, src.height, &self.draft.geometry);
@@ -1024,7 +1033,11 @@ impl WorkerState {
         )?;
         let stats = compute_histogram(&rgba);
         let b64 = encode_jpeg_base64(&rgba, crop_w, crop_h, 90)?;
-        Ok((b64, stats))
+        Ok((
+            b64,
+            stats,
+            json!({"source":[raw_w,raw_h],"delivered":[crop_w,crop_h],"scale":[crop_w as f32/raw_w,crop_h as f32/raw_h]}),
+        ))
     }
 
     fn round2(v: f32) -> f32 {
@@ -1111,8 +1124,14 @@ impl WorkerState {
         if self.writes == 0 {
             return Ok(false);
         }
-        if self.draft.inpaint_strokes != self.active_row.recipe.inpaint_strokes && !self.reviewed_since_write {
-            bail!("请先检查消除前后的对比预览，再保存调整");
+        if self.policy.mode != Mode::Apply
+            || !self.scope.contains(&self.active_row.id)
+            || self.stop_flag.load(Ordering::Acquire)
+        {
+            bail!("未授权提交或任务已停止");
+        }
+        if !self.reviewed_since_write {
+            bail!("请先在下一轮复看最新预览，再保存调整");
         }
         let before_recipe = self.active_row.recipe.clone();
         let saved = self.catalog.save_recipe_for(
@@ -1169,7 +1188,7 @@ impl WorkerState {
             diff,
         });
         if self.workspace_mode {
-            let total = self.catalog.list_photos().map(|v| v.len()).unwrap_or(0);
+            let total = self.scope.len();
             let _ = tx.send(HarnessEvent::Progress {
                 done: self.committed.len(),
                 total,
@@ -1190,11 +1209,15 @@ impl WorkerState {
         match tc.name.as_str() {
             "list_folders" => {
                 if !self.workspace_mode {
-                    bail!("当前为单张模式，未开启全图库自主模式");
+                    bail!("当前为单张模式，未开启多张模式");
                 }
-                let folders: Vec<Value> = self
+                let rows: Vec<_> = self
                     .catalog
-                    .list_folders()?
+                    .library_items()?
+                    .into_iter()
+                    .filter(|p| self.scope.contains(&p.id))
+                    .collect();
+                let folders: Vec<Value> = Catalog::summarize_folders(&rows)
                     .into_iter()
                     .map(|f| {
                         json!({
@@ -1212,16 +1235,13 @@ impl WorkerState {
             }
             "list_photos" => {
                 if !self.workspace_mode {
-                    bail!("当前为单张模式，未开启全图库自主模式");
+                    bail!("当前为单张模式，未开启多张模式");
                 }
                 let mut list = self.catalog.list_photos()?;
+                list.retain(|p| self.scope.contains(&p.id));
                 let args = tc.arguments.as_object();
                 if let Some(f) = args.and_then(|m| m.get("folder")).and_then(|v| v.as_str()) {
-                    let q = f.to_lowercase();
-                    list.retain(|p| {
-                        folder_display_name(&p.folder).to_lowercase().contains(&q)
-                            || folder_key(&p.folder).eq_ignore_ascii_case(f)
-                    });
+                    list.retain(|p| folder_key(&p.folder) == f);
                 }
                 if let Some(q) = args.and_then(|m| m.get("query")).and_then(|v| v.as_str()) {
                     let ql = q.to_lowercase();
@@ -1352,6 +1372,7 @@ impl WorkerState {
                 self.reviewed_since_write = false;
                 let _ = tx.send(HarnessEvent::Step(format!("预览 {} · {desc}", self.writes)));
                 let _ = tx.send(HarnessEvent::Preview {
+                    base: self.active_row.recipe.clone(),
                     photo_id: self.active_row.id,
                     recipe: self.draft.clone(),
                 });
@@ -1406,6 +1427,7 @@ impl WorkerState {
                 self.reviewed_since_write = false;
                 let _ = tx.send(HarnessEvent::Step(format!("预览 {} · {desc}", self.writes)));
                 let _ = tx.send(HarnessEvent::Preview {
+                    base: self.active_row.recipe.clone(),
                     photo_id: self.active_row.id,
                     recipe: self.draft.clone(),
                 });
@@ -1509,6 +1531,7 @@ impl WorkerState {
                     self.writes, preset.name, amount
                 )));
                 let _ = tx.send(HarnessEvent::Preview {
+                    base: self.active_row.recipe.clone(),
                     photo_id: self.active_row.id,
                     recipe: self.draft.clone(),
                 });
@@ -1534,28 +1557,12 @@ impl WorkerState {
                     .get("apply")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(true);
-                let [px, py] = if let Some([cx, cy, cw, ch]) = self.draft.geometry.crop {
-                    [(cx + vx.clamp(0.0, 1.0) * cw).clamp(0.0, 1.0), (cy + vy.clamp(0.0, 1.0) * ch).clamp(0.0, 1.0)]
-                } else {
-                    [vx.clamp(0.0, 1.0), vy.clamp(0.0, 1.0)]
-                };
-                // Convert oriented photo_uv -> source_uv for turn/flip
-                let mut su = px;
-                let mut sv = py;
-                if self.draft.geometry.flip_h {
-                    su = 1.0 - su;
-                }
-                if self.draft.geometry.flip_v {
-                    sv = 1.0 - sv;
-                }
-                let (su, sv) = match self.draft.geometry.turn % 4 {
-                    1 => (sv, 1.0 - su),
-                    2 => (1.0 - su, 1.0 - sv),
-                    3 => (1.0 - sv, su),
-                    _ => (su, sv),
-                };
                 let row = self.active_row.clone();
                 let src = self.decoded(&row, Some(1280))?;
+                let [su, sv] = local::source_point([vx, vy], &self.draft, [src.width, src.height]);
+                if !(0.0..=1.).contains(&su) || !(0.0..=1.).contains(&sv) {
+                    bail!("取样点位于画面外");
+                }
                 let (temp, tint) = sample_wb_eyedropper(&src, [su, sv]);
                 if !apply {
                     return Ok((
@@ -1588,6 +1595,7 @@ impl WorkerState {
                     self.writes
                 )));
                 let _ = tx.send(HarnessEvent::Preview {
+                    base: self.active_row.recipe.clone(),
                     photo_id: self.active_row.id,
                     recipe: self.draft.clone(),
                 });
@@ -1606,8 +1614,13 @@ impl WorkerState {
                     .get("keepGeometry")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(true);
-                let mut fresh = Recipe::default();
-                if keep_geom {
+                let mut fresh = Recipe {
+                    stack: self.draft.stack.clone(),
+                    spots: self.draft.spots.clone(),
+                    inpaint_strokes: self.draft.inpaint_strokes.clone(),
+                    ..Default::default()
+                };
+                if keep_geom || !self.policy.composition {
                     fresh.geometry = self.draft.geometry.clone();
                 }
                 let next = merge_preserving_locks(&self.draft, &fresh, &self.active_row.locks);
@@ -1622,6 +1635,7 @@ impl WorkerState {
                 self.reviewed_since_write = false;
                 let _ = tx.send(HarnessEvent::Step(format!("预览 {} · 已重置调色配方", self.writes)));
                 let _ = tx.send(HarnessEvent::Preview {
+                    base: self.active_row.recipe.clone(),
                     photo_id: self.active_row.id,
                     recipe: self.draft.clone(),
                 });
@@ -1640,12 +1654,14 @@ impl WorkerState {
                 let y = y.clamp(0.0, 0.95);
                 let w = w.clamp(0.05, 1.0 - x);
                 let h = h.clamp(0.05, 1.0 - y);
-                let (b64, stats) = self.render_region(x, y, w, h)?;
-                let _ = tx.send(HarnessEvent::Step("已按原始尺寸查看局部细节".into()));
+                let (b64, stats, sampling) = self.render_region(x, y, w, h)?;
+                let _ = tx.send(HarnessEvent::Step(
+                    "已检查局部细节 · 最长边 768 像素".into(),
+                ));
                 Ok((
                     json!({
                         "photoId": self.active_row.id,
-                        "region": [x, y, w, h],
+                        "region": [x, y, w, h], "sampling":sampling,
                         "meanLuma": Self::round2(stats.mean_luma),
                         "clippedHighPct": Self::round2(stats.clipped_high_pct),
                         "clippedLowPct": Self::round2(stats.clipped_low_pct)
@@ -1680,9 +1696,21 @@ impl WorkerState {
                     if !self.onnx_status.as_ref().is_some_and(|p|p.runtime_dll_found&&p.clothes){bail!("需要下载服装分割模型");}
                     if !regions.is_some_and(|r|!r["clothing"].is_null()){bail!("当前画面未识别到可处理的衣物");}
                 }
+                let mut target = self.draft.clone();
+                let mut args = eff_args;
+                if face_id > 0 {
+                    let slot = target
+                        .effects
+                        .bind_face(face_id as u8, &self.bounds)
+                        .ok_or_else(|| anyhow::anyhow!("人脸定位已变化"))?;
+                    if slot as usize > crate::recipe::FACE_LIMIT {
+                        bail!("请先核对未匹配的人脸");
+                    }
+                    args["face_id"] = json!(slot);
+                }
                 let (next, desc) = apply_adjust_with_meta(
-                    &self.draft,
-                    &eff_args,
+                    &target,
+                    &args,
                     &self.active_row.locks,
                     Some(&self.active_row.meta),
                 )?;
@@ -1699,6 +1727,7 @@ impl WorkerState {
                 self.reviewed_since_write = false;
                 let _ = tx.send(HarnessEvent::Step(format!("预览 {} · {desc}", self.writes)));
                 let _ = tx.send(HarnessEvent::Preview {
+                    base: self.active_row.recipe.clone(),
                     photo_id: self.active_row.id,
                     recipe: self.draft.clone(),
                 });
@@ -1726,6 +1755,7 @@ impl WorkerState {
                 self.reviewed_since_write = false;
                 let _ = tx.send(HarnessEvent::Step(format!("预览 {} · {desc}", self.writes)));
                 let _ = tx.send(HarnessEvent::Preview {
+                    base: self.active_row.recipe.clone(),
                     photo_id: self.active_row.id,
                     recipe: self.draft.clone(),
                 });
@@ -1790,6 +1820,7 @@ impl WorkerState {
                     if tone_locked { "白平衡" } else if wb_locked { "曝光" } else { "曝光和白平衡" }
                 )));
                 let _ = tx.send(HarnessEvent::Preview {
+                    base: self.active_row.recipe.clone(),
                     photo_id: self.active_row.id,
                     recipe: self.draft.clone(),
                 });
@@ -1855,6 +1886,7 @@ impl WorkerState {
                 self.reviewed_since_write = false;
                 let _ = tx.send(HarnessEvent::Step(format!("预览 {} · {desc}", self.writes)));
                 let _ = tx.send(HarnessEvent::Preview {
+                    base: self.active_row.recipe.clone(),
                     photo_id: self.active_row.id,
                     recipe: self.draft.clone(),
                 });
@@ -1894,6 +1926,7 @@ impl WorkerState {
                     "已回退上一步草稿".into()
                 }));
                 let _ = tx.send(HarnessEvent::Preview {
+                    base: self.active_row.recipe.clone(),
                     photo_id: self.active_row.id,
                     recipe: self.draft.clone(),
                 });
@@ -1905,13 +1938,16 @@ impl WorkerState {
             }
             "open_photo" => {
                 if !self.workspace_mode {
-                    bail!("当前为单张模式，未开启全图库自主模式");
+                    bail!("当前为单张模式，未开启多张模式");
                 }
                 let pid = tc
                     .arguments
                     .get("photoId")
                     .and_then(|v| v.as_i64())
                     .ok_or_else(|| anyhow::anyhow!("缺少 photoId"))?;
+                if !self.scope.contains(&pid) {
+                    bail!("目标不在授权范围内");
+                }
                 if pid == self.active_row.id {
                     let row = self.active_row.clone();
                     let recipe = self.draft.clone();
@@ -1921,6 +1957,14 @@ impl WorkerState {
                     self.last_semantic = sem;
                     return Ok((self.status_json(&[], Some("single")).to_string(), Some(b64)));
                 }
+                let next_row = self.catalog.get_photo(pid)?;
+                if self.policy.mode != Mode::Advice
+                    && matches!(next_row.state.as_str(), "已确认" | "跳过")
+                {
+                    bail!("目标受保护，未切换");
+                }
+                let next_recipe = next_row.recipe.clone();
+                let (b64, stats, aes, sem) = self.render_preview(&next_row, &next_recipe)?;
                 if self.writes > 0 {
                     let auto_commit = tc
                         .arguments
@@ -1937,13 +1981,9 @@ impl WorkerState {
                         .unwrap_or("AI 整轮调整");
                     self.commit_active(summary, tx)?;
                 }
-                let next_row = self.catalog.get_photo(pid)?;
-                if next_row.state == "已确认" || next_row.state == "跳过" {
-                    bail!("「{}」已标记为「{}」，AI 无法修改这张照片", next_row.name, next_row.state);
-                }
-                let next_recipe = next_row.recipe.clone();
-                let (b64, stats, aes, sem) = self.render_preview(&next_row, &next_recipe)?;
+                self.before_rgba_cache = None;
                 self.active_row = next_row;
+                self.bounds = self.gpu.face_bounds().to_vec();
                 self.draft = next_recipe;
                 self.draft_stack.clear();
                 self.writes = 0;
@@ -1959,6 +1999,7 @@ impl WorkerState {
                     self.active_row.name
                 )));
                 let _ = tx.send(HarnessEvent::Preview {
+                    base: self.active_row.recipe.clone(),
                     photo_id: self.active_row.id,
                     recipe: self.draft.clone(),
                 });
@@ -1978,13 +2019,16 @@ impl WorkerState {
             }
             "set_photo_meta" => {
                 if !self.workspace_mode {
-                    bail!("当前为单张模式，未开启全图库自主模式");
+                    bail!("当前为单张模式，未开启多张模式");
                 }
                 let pid = tc
                     .arguments
                     .get("photoId")
                     .and_then(|v| v.as_i64())
                     .unwrap_or(self.active_row.id);
+                if !self.scope.contains(&pid) {
+                    bail!("目标不在授权范围内");
+                }
                 let stars = tc
                     .arguments
                     .get("stars")
@@ -2003,16 +2047,37 @@ impl WorkerState {
                 let _ = tx.send(HarnessEvent::MetaUpdated { photo_id: pid });
                 Ok((json!({"photoId": pid, "updated": true}).to_string(), None))
             }
-            "process_selection"=>{
-                if !self.workspace_mode {bail!("组照工具只在全图库模式可用");}
-                let id=self.active_row.id;
-                let ids=&self.selected_ids;
-                if ids.len()<2 || !ids.contains(&id){bail!("请多选照片，主选一张作为参照");}
-                let mode=tc.arguments.get("mode").and_then(Value::as_str).unwrap_or("");
-                if mode=="match_skin" {
-                    if self.writes>0 {bail!("请先提交参照片的调整");}
-                    let pack=self.onnx_status.as_ref().ok_or_else(||anyhow::anyhow!("缺少人脸分区"))?;
-                    let changed=crate::stack::match_skin(&mut self.catalog,id,ids,pack,&self.stop_flag,&self.batch_id,EditActor::Ai)?;
+            "process_selection" => {
+                if !self.workspace_mode {
+                    bail!("组照工具只在多张模式可用");
+                }
+                let id = self.active_row.id;
+                let ids = &self.selected_ids;
+                if ids.len() < 2 || !ids.contains(&id) {
+                    bail!("请多选照片，主选一张作为参照");
+                }
+                let mode = tc
+                    .arguments
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if mode == "match_skin" {
+                    if self.writes > 0 {
+                        bail!("请先提交参照片的调整");
+                    }
+                    let pack = self
+                        .onnx_status
+                        .as_ref()
+                        .ok_or_else(|| anyhow::anyhow!("缺少人脸分区"))?;
+                    let changed = crate::stack::match_skin(
+                        &mut self.catalog,
+                        id,
+                        ids,
+                        pack,
+                        &self.stop_flag,
+                        &self.batch_id,
+                        EditActor::Ai,
+                    )?;
                     for &pid in &changed {
                         self.committed.insert(pid);
                         let _=tx.send(HarnessEvent::Committed{photo_id:pid,photo_name:self.catalog.get_photo(pid)?.name,batch_id:self.batch_id.clone(),diff:vec![("组照肤色".into(),"已匹配".into())]});
@@ -2026,14 +2091,26 @@ impl WorkerState {
                 next.stack=Some(crate::stack::Plan::selected(&self.catalog,&row,ids,mode)?);
                 let (image,stats,aes,sem)=self.render_before_after(&row,&next)?;
                 self.draft_stack.push(self.draft.clone());
-                self.draft=next;self.writes+=1;self.reviewed_since_write=false;
-                self.last_stats=stats;self.last_aesthetics=aes;self.last_semantic=sem;
-                let _=tx.send(HarnessEvent::Preview{photo_id:id,recipe:self.draft.clone()});
-                Ok((self.status_json(&[],Some("side_by_side_before_after")).to_string(),Some(image)))
+                self.draft = next;
+                self.writes += 1;
+                self.reviewed_since_write = false;
+                self.last_stats = stats;
+                self.last_aesthetics = aes;
+                self.last_semantic = sem;
+                let _ = tx.send(HarnessEvent::Preview {
+                    base: self.active_row.recipe.clone(),
+                    photo_id: id,
+                    recipe: self.draft.clone(),
+                });
+                Ok((
+                    self.status_json(&[], Some("side_by_side_before_after"))
+                        .to_string(),
+                    Some(image),
+                ))
             }
             "sync_style" => {
                 if !self.workspace_mode {
-                    bail!("当前为单张模式，未开启全图库自主模式");
+                    bail!("当前为单张模式，未开启多张模式");
                 }
                 let src_id = tc
                     .arguments
@@ -2056,7 +2133,7 @@ impl WorkerState {
                     .arguments
                     .get("meter")
                     .and_then(|v| v.as_bool())
-                    .unwrap_or(true);
+                    .unwrap_or(false);
                 let include: Vec<String> = tc
                     .arguments
                     .get("include")
@@ -2068,11 +2145,20 @@ impl WorkerState {
                     })
                     .unwrap_or_default();
 
+                if !self.scope.contains(&src_id)
+                    || target_ids.iter().any(|id| !self.scope.contains(id))
+                {
+                    bail!("同步范围超过授权");
+                }
                 let source = self.catalog.get_photo(src_id)?;
-                // Skip useless JPEG/Base64 encoding — compute RGBA + histogram metrics directly!
-                let (_, _, _, src_stats, _, _, _) =
-                    self.render_rgba_and_metrics(&source, &source.recipe, 480.0)?;
-                let src_lin = srgb_to_linear(src_stats.mean_luma.clamp(0.04, 0.96)).max(0.004);
+                let meter = meter && (include.is_empty() || include.iter().any(|k| k == "tone"));
+                let src_lin = if meter {
+                    let (_, _, _, stats, _, _, _) =
+                        self.render_rgba_and_metrics(&source, &source.recipe, 480.0)?;
+                    Some(srgb_to_linear(stats.mean_luma.clamp(0.04, 0.96)).max(0.004))
+                } else {
+                    None
+                };
                 let mut applied = Vec::new();
                 let mut skipped = Vec::new();
                 let mut flagged = Vec::new();
@@ -2097,7 +2183,9 @@ impl WorkerState {
                     let mut next =
                         apply_style_from(&target.recipe, &source.recipe, &include, &target.locks);
                     next.geometry = target.recipe.geometry.clone();
-                    if meter && !target.locks.iter().any(|l| l == "tone") {
+                    if let Some(src_lin) =
+                        src_lin.filter(|_| !target.locks.iter().any(|l| l == "tone"))
+                    {
                         if let Ok((_, _, _, raw_stats, _, _, _)) =
                             self.render_rgba_and_metrics(&target, &next, 360.0)
                         {
@@ -2107,8 +2195,21 @@ impl WorkerState {
                             next.tone.exposure = (next.tone.exposure + delta_ev).clamp(-5.0, 5.0);
                         }
                     }
-                    let (final_rgba, fw, fh, final_stats, _, _, _) =
-                        self.render_rgba_and_metrics(&target, &next, 360.0)?;
+                    if target.recipe == next {
+                        let unlocked =
+                            apply_style_from(&target.recipe, &source.recipe, &include, &[]);
+                        skipped.push(json!({"id":tid,"reason":if unlocked == target.recipe{"未变化"}else{"锁定"}}));
+                        continue;
+                    }
+                    let Ok((final_rgba, fw, fh, final_stats, _, _, _)) =
+                        self.render_rgba_and_metrics(&target, &next, 360.0)
+                    else {
+                        skipped.push(json!({"id":tid,"reason":"渲染失败"}));
+                        continue;
+                    };
+                    if self.stop_flag.load(Ordering::Acquire) {
+                        break;
+                    }
                     let label = format!("AI 同步「{}」的风格", source.name);
                     if let Ok(saved) = self.catalog.save_recipe_for(
                         tid,
@@ -2144,6 +2245,8 @@ impl WorkerState {
                             batch_id: self.batch_id.clone(),
                             diff: vec![("同步样式".into(), format!("来自「{}」", source.name))],
                         });
+                    } else {
+                        skipped.push(json!({"id":tid,"reason":"保存失败"}));
                     }
                 }
                 let _ = tx.send(HarnessEvent::Step(format!(
@@ -2195,12 +2298,9 @@ impl WorkerState {
                     false,
                     onnx.as_ref(),
                 )?;
-                let skin_mask = if base_vm.stats.skin_pct >= 1.0 {
-                    Some((base_vm.rgba.as_slice(), base_vm.width, base_vm.height))
-                } else {
-                    None
-                };
-
+                let current =
+                    local::visible_map(&base_vm, &baseline, [src.width, src.height], gw, gh);
+                let skin_mask = Some((current.rgba.as_slice(), gw, gh));
                 let mut rendered_rgbas = Vec::with_capacity(3);
                 let mut ui_candidates = Vec::with_capacity(3);
                 let mut summaries = Vec::with_capacity(3);
@@ -2262,7 +2362,11 @@ impl WorkerState {
                     86,
                 )?;
                 let _ = tx.send(HarnessEvent::Step("已生成原图与三种风格的对比图".into()));
-                let _ = tx.send(HarnessEvent::Candidates(row.id, ui_candidates));
+                let _ = tx.send(HarnessEvent::Candidates(
+                    row.id,
+                    self.draft.clone(),
+                    ui_candidates,
+                ));
                 Ok((
                     json!({
                         "previewLayout": "grid_2x2_orig_A_B_C",
@@ -2281,18 +2385,12 @@ impl WorkerState {
                 };
                 let row = self.active_row.clone();
                 // Solve from UNGRADED base (preserving current geometry) to eliminate double-baseline oscillation!
-                let mut raw_base = Recipe::default();
-                raw_base.geometry = self.draft.geometry.clone();
-                raw_base.spots = self.draft.spots.clone();
-                raw_base.inpaint_strokes = self.draft.inpaint_strokes.clone();
+                let raw_base = crate::recipe::reference_base(&self.draft);
                 let (base_rgba, cw, ch, _, _, _, _) =
                     self.render_rgba_and_metrics(&row, &raw_base, 480.0)?;
                 let solved = solve_reference_recipe(&base_rgba, cw, ch, &ref_rgba, rw, rh);
-                let mut next = merge_preserving_locks(&self.draft, &solved, &self.active_row.locks);
-                next.geometry = self.draft.geometry.clone();
-                next.layers = self.draft.layers.clone();
-                next.spots = self.draft.spots.clone();
-                next.inpaint_strokes = self.draft.inpaint_strokes.clone();
+                let next =
+                    crate::recipe::reference_match(&self.draft, &solved, &self.active_row.locks);
 
                 let (after_rgba, ow, oh, stats, aes, sem, _) =
                     self.render_rgba_and_metrics(&row, &next, 480.0)?;
@@ -2309,6 +2407,7 @@ impl WorkerState {
                 self.reviewed_since_write = false;
                 let _ = tx.send(HarnessEvent::Step("已按参考图的光线和色彩生成预览".into()));
                 let _ = tx.send(HarnessEvent::Preview {
+                    base: self.active_row.recipe.clone(),
                     photo_id: self.active_row.id,
                     recipe: self.draft.clone(),
                 });
@@ -2337,17 +2436,15 @@ impl WorkerState {
             }
             "auto_cull_library" => {
                 if !self.workspace_mode {
-                    bail!("当前为单张模式，未开启全图库自主模式");
+                    bail!("当前为单张模式，未开启多张模式");
                 }
                 let mut list = self.catalog.list_photos()?;
                 // Respect protected photos (`已确认` / `跳过`)!
-                list.retain(|p| p.state != "已确认" && p.state != "跳过");
+                list.retain(|p| {
+                    self.scope.contains(&p.id) && p.state != "已确认" && p.state != "跳过"
+                });
                 if let Some(f) = tc.arguments.get("folder").and_then(|v| v.as_str()) {
-                    let q = f.to_lowercase();
-                    list.retain(|p| {
-                        folder_display_name(&p.folder).to_lowercase().contains(&q)
-                            || folder_key(&p.folder).eq_ignore_ascii_case(f)
-                    });
+                    list.retain(|p| folder_key(&p.folder) == f);
                 }
                 let limit = tc
                     .arguments
@@ -2356,7 +2453,14 @@ impl WorkerState {
                     .unwrap_or(100)
                     .clamp(1, 300) as usize;
                 let mut analyzed = Vec::new();
-                for p in list.into_iter().take(limit) {
+                let offset = tc
+                    .arguments
+                    .get("offset")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as usize;
+                let end = offset.saturating_add(limit);
+                let next_offset = (end < list.len()).then_some(end);
+                for p in list.into_iter().skip(offset).take(limit) {
                     if self.stop_flag.load(Ordering::Relaxed) {
                         bail!("用户已停止选片，未写入数据库");
                     }
@@ -2388,6 +2492,9 @@ impl WorkerState {
                     .collect();
                 for i in 0..n {
                     for j in (i + 1)..n {
+                        if !crate::vision::same_burst(&analyzed[i].0, &analyzed[j].0) {
+                            continue;
+                        }
                         let dist = (analyzed[i].1.dhash ^ analyzed[j].1.dhash).count_ones();
                         if dist <= 9 {
                             let loser = if analyzed[i].1.score >= analyzed[j].1.score {
@@ -2403,7 +2510,7 @@ impl WorkerState {
                     }
                 }
                 for ((p, c), (fl, note)) in analyzed.into_iter().zip(flags) {
-                    let _ = self.catalog.set_cull_info(p.id, c.score, &note, Some(fl));
+                    self.catalog.suggest_cull(p.id, c.score, &note, fl)?;
                     if fl > 0 {
                         picks += 1;
                     } else if fl < 0 {
@@ -2411,19 +2518,19 @@ impl WorkerState {
                     }
                 }
                 let _ = tx.send(HarnessEvent::Step(format!(
-                    "AI 智能选片完成：推荐留用 {picks} 张 · 标淘汰 {rejects} 张（含连拍去重 {dup_demoted} 张）"
+                    "选片建议 · 留用 {picks} 张 · 淘汰 {rejects} 张（含连拍去重 {dup_demoted} 张），请在图库确认，未修改旗标"
                 )));
                 let _ = tx.send(HarnessEvent::MetaUpdated {
                     photo_id: self.active_row.id,
                 });
                 Ok((
-                    json!({"analyzed": n, "picks": picks, "rejects": rejects, "duplicatesDemoted": dup_demoted}).to_string(),
+                    json!({"nextOffset":next_offset, "requiresConfirmation":true,"analyzed": n, "picks": picks, "rejects": rejects, "duplicatesDemoted": dup_demoted}).to_string(),
                     None,
                 ))
             }
             "cluster_batch_sync" => {
                 if !self.workspace_mode {
-                    bail!("当前为单张模式，未开启全图库自主模式");
+                    bail!("当前为单张模式，未开启多张模式");
                 }
                 let target_ids: Vec<i64> = tc
                     .arguments
@@ -2431,6 +2538,9 @@ impl WorkerState {
                     .and_then(|v| v.as_array())
                     .map(|arr| arr.iter().filter_map(|x| x.as_i64()).take(300).collect())
                     .unwrap_or_default();
+                if target_ids.iter().any(|id| !self.scope.contains(id)) {
+                    bail!("聚类范围超过授权");
+                }
                 let mut pairs = Vec::new();
                 for tid in target_ids {
                     if self.stop_flag.load(Ordering::Relaxed) {
@@ -2509,25 +2619,19 @@ async fn run_harness_loop(req: HarnessRequest, tx: &mpsc::Sender<HarnessEvent>) 
         Some((dev, q)) => HeadlessGpu::from_shared(dev, q),
         None => HeadlessGpu::new()?,
     };
-    let mut active_row = catalog.get_photo(req.start_photo_id)?;
-    // Enforce photo protection (`已确认` / `跳过`) on start_photo_id as well!
-    if active_row.state == "已确认" || active_row.state == "跳过" {
-        if req.workspace_mode {
-            let candidate = catalog
-                .list_photos()?
-                .into_iter()
-                .find(|p| p.state != "已确认" && p.state != "跳过");
-            match candidate {
-                Some(p) => active_row = p,
-                None => bail!("图库中所有照片均处于「已确认」或「跳过」保护状态，AI 无法自动改写"),
-            }
-        } else {
-            bail!(
-                "「{}」已标记为「{}」，请先取消保护或创建虚拟副本。",
-                active_row.name,
-                active_row.state
-            );
-        }
+    let active_row = catalog.get_photo(req.start_photo_id)?;
+    let mut policy = req.policy;
+    policy.restrict(&req.user_prompt);
+    let scope: HashSet<_> = if req.workspace_mode {
+        req.scope_ids.into_iter().collect()
+    } else {
+        [req.start_photo_id].into()
+    };
+    if !scope.contains(&active_row.id) {
+        bail!("当前照片不在本次选择范围内");
+    }
+    if policy.mode != Mode::Advice && matches!(active_row.state.as_str(), "已确认" | "跳过") {
+        bail!("当前照片受保护，可选择只点评或建立虚拟副本");
     }
     let draft = active_row.recipe.clone();
     let batch_id = uuid::Uuid::new_v4().to_string();
@@ -2543,7 +2647,15 @@ async fn run_harness_loop(req: HarnessRequest, tx: &mpsc::Sender<HarnessEvent>) 
         gpu,
         selection: req.roi_hint.map(|rect| (req.start_photo_id,rect)),
         batch_id: batch_id.clone(),
-        selected_ids:req.selected_ids.clone(),
+        selected_ids: req
+            .selected_ids
+            .iter()
+            .filter(|id| scope.contains(id))
+            .copied()
+            .collect(),
+        bounds: Vec::new(),
+        scope,
+        policy,
         workspace_mode: req.workspace_mode,
         stop_flag: req.stop_flag.clone(),
         active_row: active_row.clone(),
@@ -2635,7 +2747,7 @@ async fn run_harness_loop(req: HarnessRequest, tx: &mpsc::Sender<HarnessEvent>) 
     let mut roi_b64_opt: Option<String> = None;
     let mut roi_prompt_section = String::new();
     if let Some([rx, ry, rw, rh]) = req.roi_hint {
-        if let Ok((b64, _)) = state.render_region(rx, ry, rw, rh) {
+        if let Ok((b64, _, _)) = state.render_region(rx, ry, rw, rh) {
             roi_b64_opt = Some(b64);
             roi_prompt_section = format!(
                 "\n【用户画布圈选区域 (Circle-to-Edit ROI)】当前画布 view_uv 归一化坐标 [{:.3}, {:.3}, {:.3}, {:.3}]（中心 [{:.3}, {:.3}]，半径 [{:.3}, {:.3}]，可直接用于 adjust 蒙版与 heal_spot），已附带该区域 100% 局部特写图，请重点处理该指定区域！\n",
@@ -2677,7 +2789,7 @@ async fn run_harness_loop(req: HarnessRequest, tx: &mpsc::Sender<HarnessEvent>) 
         ref_prompt_section,
         roi_prompt_section,
         if req.workspace_mode {
-            "全图库自主调度（可浏览目录、智能选片、场景聚类、批量同步风格）"
+            "多张模式，仅操作列出的授权照片。目录筛选请传 folderKey。"
         } else {
             "单张模式（仅操作当前照片）"
         },
@@ -2696,28 +2808,26 @@ async fn run_harness_loop(req: HarnessRequest, tx: &mpsc::Sender<HarnessEvent>) 
         images_b64: init_images,
     });
 
-    let scene_bucket = detect_scene_bucket(&state.last_stats, &state.last_semantic);
-    let taste_summary = state
-        .catalog
-        .load_taste_profile()
-        .prompt_summary_for_scene(scene_bucket);
     let mut sys_prompt = SYSTEM_PROMPT.to_string();
-    if !taste_summary.is_empty() {
-        sys_prompt.push('\n');
-        sys_prompt.push_str(&taste_summary);
-    }
+    let preferences = state.catalog.load_taste_profile();
     if !req.custom_skill.trim().is_empty() {
         sys_prompt.push_str("\n【用户偏好指令】\n");
         sys_prompt.push_str(req.custom_skill.trim());
     }
-    let tools = harness_tools(req.workspace_mode);
+    let mut target_failed = false;
+    let mut batch_failed = false;
     let max_turns = req.max_turns.clamp(2, 40);
     let mut total_tokens = 0u64;
     let mut finished_cleanly = false;
 
+    let mut declared_mode = state.policy.mode;
+    let mut tools = state.policy.declarations(req.workspace_mode);
+    let mut validators = pi::Tools::new(&tools)?;
     for turn in 0..max_turns {
         if req.stop_flag.load(Ordering::Relaxed) {
-            let _ = tx.send(HarnessEvent::Step("任务已停止，未提交的草稿已放弃".into()));
+            let _ = tx.send(HarnessEvent::Step(
+                "任务已停止，未提交的草稿保留为预览".into(),
+            ));
             let _ = tx.send(HarnessEvent::Aborted);
             return Ok(());
         }
@@ -2730,6 +2840,7 @@ async fn run_harness_loop(req: HarnessRequest, tx: &mpsc::Sender<HarnessEvent>) 
             std::mem::take(&mut *q)
         };
         for st in steers {
+            state.policy.restrict(&st);
             let _ = tx.send(HarnessEvent::Step(format!("收到纠偏: {st}")));
             messages.push(AgentMsg::User {
                 text: format!("[用户实时纠偏] {st}"),
@@ -2739,7 +2850,24 @@ async fn run_harness_loop(req: HarnessRequest, tx: &mpsc::Sender<HarnessEvent>) 
 
         // Remove redundant images and compact older JSON payloads.
         compact_context(&mut messages, 2, has_reference);
-
+        // Pi prepareNextTurn: recalculate the currently available tools and visual context.
+        if declared_mode != state.policy.mode {
+            declared_mode = state.policy.mode;
+            tools = state.policy.declarations(req.workspace_mode);
+            validators = pi::Tools::new(&tools)?;
+        }
+        let current_prompt = format!(
+            "{}\n{}\n当前照片 #{} · 版本 {} · 授权 {} 张。{}",
+            sys_prompt,
+            state.policy.instruction(),
+            state.active_row.id,
+            state.active_row.rev,
+            state.scope.len(),
+            preferences.prompt_summary_for_scene(detect_scene_bucket(
+                &state.last_stats,
+                &state.last_semantic
+            ))
+        );
         let _ = tx.send(HarnessEvent::Step(format!(
             "第 {} 轮 · 正在规划调整方案…",
             turn + 1
@@ -2748,7 +2876,7 @@ async fn run_harness_loop(req: HarnessRequest, tx: &mpsc::Sender<HarnessEvent>) 
         let chat_fut = chat_turn(
             &req.cfg,
             &req.api_key,
-            &sys_prompt,
+            &current_prompt,
             &messages,
             &tools,
             &req.stop_flag,
@@ -2767,7 +2895,7 @@ async fn run_harness_loop(req: HarnessRequest, tx: &mpsc::Sender<HarnessEvent>) 
         let out = tokio::select! {
             biased;
             _ = cancel_fut => {
-                let _ = tx.send(HarnessEvent::Step("已立即中止当前任务，未提交的草稿已放弃".into()));
+                let _ = tx.send(HarnessEvent::Step("已立即中止当前任务，未提交的草稿保留为预览".into()));
                 let _ = tx.send(HarnessEvent::Aborted);
                 return Ok(());
             }
@@ -2778,6 +2906,13 @@ async fn run_harness_loop(req: HarnessRequest, tx: &mpsc::Sender<HarnessEvent>) 
             let _ = tx.send(HarnessEvent::Step(format!("服务端命中缓存 · 读取 {} tokens", out.cached_tokens)));
         }
 
+        if !pi::complete(&out) {
+            let _ = tx.send(HarnessEvent::Step(
+                "模型回复不完整、被拦截或参数损坏，未执行本轮工具。".into(),
+            ));
+            batch_failed = true;
+            break;
+        }
         if !out.text.trim().is_empty() {
             let _ = tx.send(HarnessEvent::Assistant(out.text.clone()));
         }
@@ -2787,40 +2922,29 @@ async fn run_harness_loop(req: HarnessRequest, tx: &mpsc::Sender<HarnessEvent>) 
         });
 
         if out.tool_calls.is_empty() {
-            // Handle truncated output (FinishReason::Length) cleanly instead of falsely auto-committing!
-            if out.finish_reason == FinishReason::Length && turn + 1 < max_turns {
-                let _ = tx.send(HarnessEvent::Step("模型输出达到长度上限被截断，正在续接完成…".into()));
-                messages.push(AgentMsg::User {
-                    text: "[系统提示] 你上一轮输出因达到最大长度上限被截断。请直接用简洁的工具调用或简短总结完成当前修图。".into(),
-                    images_b64: Vec::new(),
-                });
-                continue;
-            }
-            if out.finish_reason == FinishReason::ContentFilter {
-                let _ = tx.send(HarnessEvent::Step("模型触发内容安全过滤提前终止，未自动提交未复核草稿".into()));
-                finished_cleanly = false;
-                break;
-            }
             // If user sent a Steer while the model was streaming its final response, NEVER drop it — continue loop!
             let has_steer_now = !req
                 .steer_queue
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .is_empty();
-            if has_steer_now && turn + 1 < max_turns {
+            if has_steer_now {
                 continue;
             }
             // The model observed the latest preview and deliberately ended its loop!
             state.reviewed_since_write = true;
-            finished_cleanly = true;
+            finished_cleanly = !batch_failed && !target_failed;
             break;
         }
 
         // Only a subsequent model response can acknowledge the previous preview.
         state.reviewed_since_write = true;
+        let mut skip_writes = false;
         for tc in &out.tool_calls {
             if req.stop_flag.load(Ordering::Relaxed) {
-                let _ = tx.send(HarnessEvent::Step("任务已停止，未提交的草稿已放弃".into()));
+                let _ = tx.send(HarnessEvent::Step(
+                    "任务已停止，未提交的草稿保留为预览".into(),
+                ));
                 let _ = tx.send(HarnessEvent::Aborted);
                 return Ok(());
             }
@@ -2841,15 +2965,36 @@ async fn run_harness_loop(req: HarnessRequest, tx: &mpsc::Sender<HarnessEvent>) 
             }
 
             state.switched_photo = false;
-            let outcome = state.execute_tool(tc, tx);
-            let runs=state.onnx_status.as_ref().and_then(OnnxPackStatus::take_runs);
-            if tc.name=="remove_object" && runs.as_ref().is_some_and(|r|r["removal"]["method"]=="builtin") {
-                let _=tx.send(HarnessEvent::Step("已使用内置填补，请检查消除边缘".into()));
+            if (skip_writes || target_failed && tc.name != "open_photo")
+                && is_mutating_tool(&tc.name)
+            {
+                messages.push(pi::error_message(
+                    tc,
+                    "DEPENDENCY_FAILED",
+                    state.active_row.id,
+                ));
+                continue;
+            }
+            let outcome = validators
+                .prepare(tc)
+                .and_then(|_| state.execute_tool(tc, tx));
+            let runs = state
+                .onnx_status
+                .as_ref()
+                .and_then(OnnxPackStatus::take_runs);
+            if tc.name == "remove_object"
+                && runs
+                    .as_ref()
+                    .is_some_and(|r| r["removal"]["method"] == "builtin")
+            {
+                let _ = tx.send(HarnessEvent::Step("已使用内置填补，请检查消除边缘".into()));
             }
             match outcome {
                 Ok((res_text, img_opt)) => {
                     if state.switched_photo {
                         clear_all_images(&mut messages, has_reference);
+                        target_failed = false;
+                        skip_writes = true; // all remaining actions must first see the new preview
                     }
                     messages.push(AgentMsg::ToolResult {
                         call_id: tc.id.clone(),
@@ -2859,14 +3004,21 @@ async fn run_harness_loop(req: HarnessRequest, tx: &mpsc::Sender<HarnessEvent>) 
                     });
                 }
                 Err(e) => {
-                    let msg = e.to_string();
-                    let _ = tx.send(HarnessEvent::Step(format!("这一步未完成，{msg}")));
-                    messages.push(AgentMsg::ToolResult {
-                        call_id: tc.id.clone(),
-                        name: tc.name.clone(),
-                        text: local::attach_runs(json!({"error": msg}).to_string(), runs),
-                        image_b64: None,
-                    });
+                    let _ = tx.send(HarnessEvent::Step(format!("这一步未完成，{e}")));
+                    if tc.name == "open_photo" {
+                        target_failed = true;
+                    }
+                    skip_writes = true;
+                    batch_failed = true;
+                    messages.push(pi::error_message(
+                        tc,
+                        if target_failed {
+                            "TARGET_UNAVAILABLE"
+                        } else {
+                            "TOOL_FAILED"
+                        },
+                        state.active_row.id,
+                    ));
                 }
             }
         }
@@ -2880,7 +3032,9 @@ async fn run_harness_loop(req: HarnessRequest, tx: &mpsc::Sender<HarnessEvent>) 
         .unwrap_or_else(|e| e.into_inner())
         .is_empty();
     if state.writes > 0 && !req.stop_flag.load(Ordering::Relaxed) && !has_pending_steer {
-        if finished_cleanly && state.reviewed_since_write {
+        if state.policy.mode == Mode::Preview {
+            let _ = tx.send(HarnessEvent::Step("预览已保留，可在本地应用或放弃".into()));
+        } else if finished_cleanly && state.reviewed_since_write {
             if let Err(e) = state.commit_active("AI 整轮调整", tx) {
                 let _ = tx.send(HarnessEvent::Step(format!(
                     "自动提交失败（可能照片已被手动修改，保留当前草稿）：{e}"
@@ -2888,11 +3042,17 @@ async fn run_harness_loop(req: HarnessRequest, tx: &mpsc::Sender<HarnessEvent>) 
             }
         } else {
             let _ = tx.send(HarnessEvent::Step(
-                "已达轮次上限或最新预览未经模型复看，未自动提交（可继续指令或手动保存）".into(),
+                "本轮未完成复核，草稿已保留，未自动提交".into(),
             ));
         }
     }
 
+    if !finished_cleanly || (state.writes > 0 && state.policy.mode == Mode::Apply) {
+        let _ = tx.send(HarnessEvent::Error(
+            "任务未完整结束。请检查已保存的步骤与待确认的预览。".into(),
+        ));
+        return Ok(());
+    }
     let _ = tx.send(HarnessEvent::Done {
         batch_id,
         committed_count: state.committed.len(),
@@ -2972,7 +3132,7 @@ mod tests {
     }
 
     #[test]
-    fn pi_harness_new_tools_crop_uv_mapping_and_context_compaction_work() {
+    fn photo_tools_crop_uv_mapping_and_context_compaction_work() {
         // 1. Single-photo mode exposes editing tools while keeping batch operations out of scope.
         let single: Vec<&str> = harness_tools(false).iter().map(|t| t.name).collect();
         assert!(!single.contains(&"process_selection"));
@@ -3040,7 +3200,7 @@ mod tests {
         ];
         compact_context(&mut msgs, 2, true);
         if let AgentMsg::User { images_b64, .. } = &msgs[0] {
-            assert_eq!(images_b64, &vec!["ref_img".to_string()], "must keep reference image but prune redundant raw target");
+            assert_eq!(images_b64, &["ref_img", "target_init"]);
         }
         if let AgentMsg::ToolResult { text, image_b64, .. } = &msgs[1] {
             assert!(image_b64.is_none());
