@@ -635,7 +635,7 @@ fn is_mutating_tool(name: &str) -> bool {
     )
 }
 
-/// Pi-style context compaction:
+/// Compact the conversation history before the next model call.
 /// 1) Prunes old base64 tool images beyond `keep_recent_tool_imgs`.
 /// 2) Once a `Before|After` preview exists in tool results, drops the redundant initial raw photo from the first User message
 ///    (while preserving any attached Reference photo!).
@@ -2737,7 +2737,7 @@ async fn run_harness_loop(req: HarnessRequest, tx: &mpsc::Sender<HarnessEvent>) 
             });
         }
 
-        // Pi-style context compaction: prune duplicate/old images AND compact historical JSON payloads!
+        // Remove redundant images and compact older JSON payloads.
         compact_context(&mut messages, 2, has_reference);
 
         let _ = tx.send(HarnessEvent::Step(format!(
@@ -2973,7 +2973,7 @@ mod tests {
 
     #[test]
     fn pi_harness_new_tools_crop_uv_mapping_and_context_compaction_work() {
-        // 1. All new Pi editing tools exposed in single-photo mode without breaching workspace boundary
+        // 1. Single-photo mode exposes editing tools while keeping batch operations out of scope.
         let single: Vec<&str> = harness_tools(false).iter().map(|t| t.name).collect();
         assert!(!single.contains(&"process_selection"));
         assert!(harness_tools(true).iter().any(|t|t.name=="process_selection"));
