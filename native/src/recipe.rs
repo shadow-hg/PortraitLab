@@ -209,6 +209,46 @@ pub struct Optics {
     pub ca_blue: f32,
 }
 
+/// Face 0 is the shared style. Numbered overrides are private to the photo.
+pub const FACE_LIMIT: usize = 8;
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Portrait {
+    pub skin_smooth: f32,
+    pub pore_keep: f32,
+    pub blemish: f32,
+    pub dodge_burn: f32,
+    pub shine: f32,
+    pub skin_even: f32,
+    pub redness: f32,
+    pub skin_light: f32,
+    pub under_eye: f32,
+    pub eye_enhance: f32,
+    pub sclera: f32,
+    pub teeth_whiten: f32,
+    pub fill_light: f32,
+}
+
+impl Default for Portrait {
+    fn default() -> Self {
+        Self {
+            skin_smooth: 0.0,
+            pore_keep: 80.0,
+            blemish: 0.0,
+            dodge_burn: 0.0,
+            shine: 0.0,
+            skin_even: 0.0,
+            redness: 0.0,
+            skin_light: 0.0,
+            under_eye: 0.0,
+            eye_enhance: 0.0,
+            sclera: 0.0,
+            teeth_whiten: 0.0,
+            fill_light: 0.0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Effects {
@@ -224,12 +264,15 @@ pub struct Effects {
     pub focus_depth: f32,
     /// Atmospheric depth haze (-100..100).
     pub depth_haze: f32,
-    /// Frequency-separated pore-preserving portrait skin smoothing (0..100).
-    pub skin_smooth: f32,
-    /// Subtle eye catchlight & iris micro-clarity (0..100).
-    pub eye_enhance: f32,
-    /// Subtle natural teeth/sclera desaturation & lift (0..100).
-    pub teeth_whiten: f32,
+    #[serde(flatten)]
+    pub portrait: Portrait,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub faces: std::collections::BTreeMap<u8, Portrait>,
+    /// EV and OKLab chroma offsets, estimated from selected reference photos.
+    pub skin_shift: [f32; 3],
+    pub smart_denoise: f32,
+    pub micro_detail: f32,
+    pub fabric: f32,
 }
 
 impl Default for Effects {
@@ -242,9 +285,12 @@ impl Default for Effects {
             lens_blur: 0.0,
             focus_depth: 0.25,
             depth_haze: 0.0,
-            skin_smooth: 0.0,
-            eye_enhance: 0.0,
-            teeth_whiten: 0.0,
+            portrait: Portrait::default(),
+            faces: Default::default(),
+            skin_shift: [0.0; 3],
+            smart_denoise: 0.0,
+            micro_detail: 0.0,
+            fabric: 0.0,
         }
     }
 }
@@ -491,6 +537,8 @@ impl Default for MaskLayer {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Recipe {
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub stack: Option<crate::stack::Plan>,
     pub tone: Tone,
     pub wb: WhiteBalance,
     pub color: Color,
@@ -567,9 +615,8 @@ impl Recipe {
 
     pub fn portrait_modified(&self) -> bool {
         let d = Effects::default();
-        (self.effects.skin_smooth - d.skin_smooth).abs() > 1e-4
-            || (self.effects.eye_enhance - d.eye_enhance).abs() > 1e-4
-            || (self.effects.teeth_whiten - d.teeth_whiten).abs() > 1e-4
+        self.effects.portrait != d.portrait || !self.effects.faces.is_empty()
+            || self.effects.skin_shift != d.skin_shift || self.effects.fabric != 0.0
     }
 
     /// Concise human-readable adjustment summary comparing `before` -> `after` for AI Co-Pilot cards.
@@ -580,6 +627,7 @@ impl Recipe {
                 out.push((name.to_string(), fmt));
             }
         };
+        if before.stack!=after.stack {push_f("多帧合成",0.0,1.0,0.01,after.stack.as_ref().map_or_else(||"关闭".to_owned(),|v|format!("{} · {} 张",v.mode.label(),v.frames.len()+1)));}
         push_f("曝光", before.tone.exposure, after.tone.exposure, 0.02, format!("{:+.2} EV", after.tone.exposure));
         push_f("对比度", before.tone.contrast, after.tone.contrast, 1.0, format!("{:+.0}", after.tone.contrast));
         push_f("高光", before.tone.highlights, after.tone.highlights, 1.0, format!("{:+.0}", after.tone.highlights));
@@ -596,7 +644,26 @@ impl Recipe {
         push_f("暗角", before.effects.vignette, after.effects.vignette, 1.0, format!("{:+.0}", after.effects.vignette));
         push_f("颗粒", before.effects.grain, after.effects.grain, 1.0, format!("{:.0}", after.effects.grain));
         push_f("红晕", before.effects.halation, after.effects.halation, 1.0, format!("{:.0}", after.effects.halation));
-        push_f("磨皮", before.effects.skin_smooth, after.effects.skin_smooth, 1.0, format!("{:.0}", after.effects.skin_smooth));
+        let src = &before.effects.portrait;
+        let dst = &after.effects.portrait;
+        push_f("磨皮", src.skin_smooth, dst.skin_smooth, 0.01, format!("{:.0}", dst.skin_smooth));
+        push_f("纹理保留", src.pore_keep, dst.pore_keep, 0.01, format!("{:.0}", dst.pore_keep));
+        push_f("瑕疵修复", src.blemish, dst.blemish, 0.01, format!("{:.0}", dst.blemish));
+        push_f("光影均匀", src.dodge_burn, dst.dodge_burn, 0.01, format!("{:.0}", dst.dodge_burn));
+        push_f("油光控制", src.shine, dst.shine, 0.01, format!("{:.0}", dst.shine));
+        push_f("肤色统一", src.skin_even, dst.skin_even, 0.01, format!("{:.0}", dst.skin_even));
+        push_f("减轻泛红", src.redness, dst.redness, 0.01, format!("{:.0}", dst.redness));
+        push_f("肤色明度", src.skin_light, dst.skin_light, 0.01, format!("{:.0}", dst.skin_light));
+        push_f("黑眼圈淡化", src.under_eye, dst.under_eye, 0.01, format!("{:.0}", dst.under_eye));
+        push_f("眼神光", src.eye_enhance, dst.eye_enhance, 0.01, format!("{:.0}", dst.eye_enhance));
+        push_f("眼白净化", src.sclera, dst.sclera, 0.01, format!("{:.0}", dst.sclera));
+        push_f("自然齿白", src.teeth_whiten, dst.teeth_whiten, 0.01, format!("{:.0}", dst.teeth_whiten));
+        push_f("面部补光", src.fill_light, dst.fill_light, 0.01, format!("{:.0}", dst.fill_light));
+        push_f("智能降噪", before.effects.smart_denoise, after.effects.smart_denoise, 0.01, format!("{:.0}", after.effects.smart_denoise));
+        push_f("精细纹理", before.effects.micro_detail, after.effects.micro_detail, 0.01, format!("{:.0}", after.effects.micro_detail));
+        push_f("衣物平整", before.effects.fabric, after.effects.fabric, 0.01, format!("{:.0}", after.effects.fabric));
+        if before.effects.faces != after.effects.faces {push_f("分人精修", 0.0, 1.0, 0.01, format!("{} 人",after.effects.faces.len()));}
+        if before.effects.skin_shift != after.effects.skin_shift {push_f("组照肤色",0.0,1.0,0.01,"匹配".into());}
         if before.color.hsl != after.color.hsl {
             out.push(("HSL".into(), "已微调".into()));
         }
@@ -742,12 +809,30 @@ impl Recipe {
                 push_nz(&mut em, "focus_depth", self.effects.focus_depth, -1.0);
             }
             push_nz(&mut em, "depth_haze", self.effects.depth_haze, 0.0);
-            push_nz(&mut em, "skin_smooth", self.effects.skin_smooth, 0.0);
-            push_nz(&mut em, "eye_enhance", self.effects.eye_enhance, 0.0);
-            push_nz(&mut em, "teeth_whiten", self.effects.teeth_whiten, 0.0);
+            push_nz(&mut em, "skin_smooth", self.effects.portrait.skin_smooth, 0.0);
+            push_nz(&mut em, "pore_keep", self.effects.portrait.pore_keep, 80.0);
+            push_nz(&mut em, "blemish", self.effects.portrait.blemish, 0.0);
+            push_nz(&mut em, "dodge_burn", self.effects.portrait.dodge_burn, 0.0);
+            push_nz(&mut em, "shine", self.effects.portrait.shine, 0.0);
+            push_nz(&mut em, "skin_even", self.effects.portrait.skin_even, 0.0);
+            push_nz(&mut em, "redness", self.effects.portrait.redness, 0.0);
+            push_nz(&mut em, "skin_light", self.effects.portrait.skin_light, 0.0);
+            push_nz(&mut em, "under_eye", self.effects.portrait.under_eye, 0.0);
+            push_nz(&mut em, "eye_enhance", self.effects.portrait.eye_enhance, 0.0);
+            push_nz(&mut em, "sclera", self.effects.portrait.sclera, 0.0);
+            push_nz(&mut em, "teeth_whiten", self.effects.portrait.teeth_whiten, 0.0);
+            push_nz(&mut em, "fill_light", self.effects.portrait.fill_light, 0.0);
+            push_nz(&mut em, "smart_denoise", self.effects.smart_denoise, 0.0);
+            push_nz(&mut em, "micro_detail", self.effects.micro_detail, 0.0);
+            push_nz(&mut em, "fabric", self.effects.fabric, 0.0);
+            if !self.effects.faces.is_empty(){em.insert("faces".into(),serde_json::json!(self.effects.faces));}
+            if self.effects.skin_shift != [0.0;3]{em.insert("skin_shift".into(),serde_json::json!(self.effects.skin_shift));}
             if !em.is_empty() {
                 root.insert("effects".into(), Value::Object(em));
             }
+        }
+        if let Some(plan)=&self.stack {
+            root.insert("stack".into(),serde_json::json!({"mode":plan.mode,"frames":plan.frames.len()+1}));
         }
         if self.geometry != Geometry::default() {
             root.insert("geometry".into(), serde_json::json!(self.geometry));
@@ -822,6 +907,7 @@ pub fn merge_preserving_locks(current: &Recipe, candidate: &Recipe, locks: &[Str
         out.optics = current.optics.clone();
     }
     if locked("effects") {
+        out.stack=current.stack.clone();
         out.effects = current.effects.clone();
     }
     if locked("crop") {
@@ -1172,9 +1258,9 @@ pub fn apply_adjust_with_meta(
             ("lens_blur", "景深虚化", &mut next.effects.lens_blur, 0.0, 100.0),
             ("focus_depth", "对焦深度", &mut next.effects.focus_depth, 0.0, 1.0),
             ("depth_haze", "空气透视", &mut next.effects.depth_haze, -100.0, 100.0),
-            ("skin_smooth", "频率分离平滑", &mut next.effects.skin_smooth, 0.0, 100.0),
-            ("eye_enhance", "眼神光增强", &mut next.effects.eye_enhance, 0.0, 100.0),
-            ("teeth_whiten", "齿白自然", &mut next.effects.teeth_whiten, 0.0, 100.0),
+            ("smart_denoise", "智能降噪", &mut next.effects.smart_denoise, 0.0, 100.0),
+            ("micro_detail", "精细纹理", &mut next.effects.micro_detail, 0.0, 100.0),
+            ("fabric", "衣物平整", &mut next.effects.fabric, 0.0, 100.0),
         ] {
             if let Some(v) = f32_field(obj, k, mn, mx)? {
                 if locked("effects") {
@@ -1183,6 +1269,39 @@ pub fn apply_adjust_with_meta(
                 *slot = v;
                 notes.push(format!("{label} {v:.2}"));
             }
+        }
+        let person = match obj.get("face_id") {
+            None | Some(Value::Null) => 0,
+            Some(v) => v.as_u64().filter(|i| *i <= FACE_LIMIT as u64)
+                .ok_or_else(||anyhow::anyhow!("人物编号必须为 0–{FACE_LIMIT}"))? as u8,
+        };
+        let mut pt = next.effects.faces.get(&person).copied().unwrap_or(next.effects.portrait);
+        let mut edited = false;
+        for (key,label,slot,lo) in [
+            ("skin_smooth","自然磨皮", &mut pt.skin_smooth, 0.0),
+            ("pore_keep","纹理保留", &mut pt.pore_keep, 0.0),
+            ("blemish","瑕疵修复", &mut pt.blemish, 0.0),
+            ("dodge_burn","光影均匀", &mut pt.dodge_burn, 0.0),
+            ("shine","油光控制", &mut pt.shine, 0.0),
+            ("skin_even","肤色统一", &mut pt.skin_even, 0.0),
+            ("redness","减轻泛红", &mut pt.redness, 0.0),
+            ("skin_light","肤色明度", &mut pt.skin_light, -100.0),
+            ("under_eye","黑眼圈淡化", &mut pt.under_eye, 0.0),
+            ("eye_enhance","眼神光", &mut pt.eye_enhance, 0.0),
+            ("sclera","眼白净化", &mut pt.sclera, 0.0),
+            ("teeth_whiten","自然齿白", &mut pt.teeth_whiten, 0.0),
+            ("fill_light","面部补光", &mut pt.fill_light, 0.0),
+        ] {
+            if let Some(v) = f32_field(obj, key, lo, 100.0)? {
+                if locked("effects") { bail!("效果已锁定"); }
+                *slot=v;
+                edited=true;
+                notes.push(format!("{label} {v:.0}"));
+            }
+        }
+        if edited {
+            if person==0 { next.effects.portrait=pt; }
+            else { next.effects.faces.insert(person,pt); notes.push(format!("人物 {person}")); }
         }
         if let Some(cal) = obj.get("calibration").and_then(|v| v.as_object()) {
             if locked("color") {
@@ -1296,7 +1415,7 @@ pub fn apply_adjust_with_meta(
         "temperature", "temp", "whites", "blacks", "texture", "vibrance", "hsl",
         "grading", "curves", "calibration", "bw", "vignette", "grain", "halation",
         "orton_glow", "lens_blur", "focus_depth", "depth_haze", "skin_smooth",
-        "eye_enhance", "teeth_whiten", "noise_reduction", "chroma_nr", "auto_profile",
+        "face_id", "pore_keep", "blemish", "dodge_burn", "shine", "skin_even", "redness", "skin_light", "under_eye", "eye_enhance", "sclera", "teeth_whiten", "fill_light", "smart_denoise", "micro_detail", "fabric", "noise_reduction", "chroma_nr", "auto_profile",
         "distortion", "lens_vignette", "defringe", "ca_red", "ca_blue",
     ] {
         if obj.get(bad_global).is_some() {
@@ -1705,6 +1824,8 @@ pub fn apply_style_from(
     }
     if has("effects") && !locked("effects") {
         out.effects = source.effects.clone();
+        out.effects.faces = target.effects.faces.clone();
+        out.effects.skin_shift = target.effects.skin_shift;
     }
     if has("look") && !locked("look") {
         out.look = source.look.clone();
@@ -1870,11 +1991,29 @@ pub fn blend_preset_recipe(
         lens_blur: lerp_f32(base.effects.lens_blur, preset.effects.lens_blur, t),
         focus_depth: lerp_f32(base.effects.focus_depth, preset.effects.focus_depth, t),
         depth_haze: lerp_f32(base.effects.depth_haze, preset.effects.depth_haze, t),
-        skin_smooth: lerp_f32(base.effects.skin_smooth, preset.effects.skin_smooth, t),
-        eye_enhance: lerp_f32(base.effects.eye_enhance, preset.effects.eye_enhance, t),
-        teeth_whiten: lerp_f32(base.effects.teeth_whiten, preset.effects.teeth_whiten, t),
+        portrait: Portrait {
+            skin_smooth: lerp_f32(base.effects.portrait.skin_smooth, preset.effects.portrait.skin_smooth, t),
+            pore_keep: lerp_f32(base.effects.portrait.pore_keep, preset.effects.portrait.pore_keep, t),
+            blemish: lerp_f32(base.effects.portrait.blemish, preset.effects.portrait.blemish, t),
+            dodge_burn: lerp_f32(base.effects.portrait.dodge_burn, preset.effects.portrait.dodge_burn, t),
+            shine: lerp_f32(base.effects.portrait.shine, preset.effects.portrait.shine, t),
+            skin_even: lerp_f32(base.effects.portrait.skin_even, preset.effects.portrait.skin_even, t),
+            redness: lerp_f32(base.effects.portrait.redness, preset.effects.portrait.redness, t),
+            skin_light: lerp_f32(base.effects.portrait.skin_light, preset.effects.portrait.skin_light, t),
+            under_eye: lerp_f32(base.effects.portrait.under_eye, preset.effects.portrait.under_eye, t),
+            eye_enhance: lerp_f32(base.effects.portrait.eye_enhance, preset.effects.portrait.eye_enhance, t),
+            sclera: lerp_f32(base.effects.portrait.sclera, preset.effects.portrait.sclera, t),
+            teeth_whiten: lerp_f32(base.effects.portrait.teeth_whiten, preset.effects.portrait.teeth_whiten, t),
+            fill_light: lerp_f32(base.effects.portrait.fill_light, preset.effects.portrait.fill_light, t),
+        },
+        smart_denoise: lerp_f32(base.effects.smart_denoise, preset.effects.smart_denoise, t),
+        micro_detail: lerp_f32(base.effects.micro_detail, preset.effects.micro_detail, t),
+        fabric: lerp_f32(base.effects.fabric, preset.effects.fabric, t),
+        faces: base.effects.faces.clone(),
+        skin_shift: base.effects.skin_shift,
     };
     // Preserve photo-specific crop/geometry/layers/spots/inpaint
+    cand.stack=base.stack.clone();
     cand.geometry = base.geometry.clone();
     cand.layers = base.layers.clone();
     cand.spots = base.spots.clone();
@@ -2428,7 +2567,7 @@ pub fn builtin_presets() -> &'static [BuiltinPreset] {
         r.color.vibrance = 10.0;
         r.color.hsl.orange = HslBand { hue: -2.0, saturation: -4.0, luminance: 10.0 };
         r.color.hsl.yellow = HslBand { hue: -10.0, saturation: -18.0, luminance: 4.0 };
-        r.effects.skin_smooth = 22.0; r.effects.eye_enhance = 16.0; r.effects.teeth_whiten = 14.0;
+        r.effects.portrait.skin_smooth = 22.0; r.effects.portrait.eye_enhance = 16.0; r.effects.portrait.teeth_whiten = 14.0;
         r.effects.vignette = -10.0;
         push("人像", "杂志棚拍精修", "通透奶油肤 · 保毛孔眼神光", [[58, 56, 60], [206, 170, 152], [244, 236, 228]], r);
     }
@@ -2440,7 +2579,7 @@ pub fn builtin_presets() -> &'static [BuiltinPreset] {
         r.color.hsl.orange = HslBand { hue: 0.0, saturation: -8.0, luminance: 14.0 };
         r.color.hsl.green = HslBand { hue: 18.0, saturation: -24.0, luminance: 12.0 };
         r.color.grading.shadows = GradeWheel { hue: 188.0, saturation: 14.0, luminance: 8.0 };
-        r.effects.skin_smooth = 18.0; r.effects.orton_glow = 18.0;
+        r.effects.portrait.skin_smooth = 18.0; r.effects.orton_glow = 18.0;
         push("人像", "日系森女清透", "轻盈高调 · 柔青绿氧气感", [[82, 108, 102], [178, 198, 184], [242, 244, 240]], r);
     }
     {
@@ -2450,7 +2589,7 @@ pub fn builtin_presets() -> &'static [BuiltinPreset] {
         r.color.vibrance = 14.0;
         r.color.hsl.orange = HslBand { hue: 2.0, saturation: 4.0, luminance: 8.0 };
         r.color.grading.highlights = GradeWheel { hue: 38.0, saturation: 24.0, luminance: 4.0 };
-        r.effects.orton_glow = 22.0; r.effects.halation = 20.0; r.effects.skin_smooth = 16.0;
+        r.effects.orton_glow = 22.0; r.effects.halation = 20.0; r.effects.portrait.skin_smooth = 16.0;
         push("人像", "逆光黄金人像", "提暗保高光 · 暖金柔光晕", [[70, 56, 46], [208, 162, 118], [250, 224, 170]], r);
     }
     {
@@ -2461,7 +2600,7 @@ pub fn builtin_presets() -> &'static [BuiltinPreset] {
         r.color.vibrance = -16.0; r.color.saturation = -18.0;
         r.color.hsl.orange = HslBand { hue: 2.0, saturation: -10.0, luminance: 8.0 };
         r.color.grading.midtones = GradeWheel { hue: 34.0, saturation: 10.0, luminance: 0.0 };
-        r.effects.skin_smooth = 20.0;
+        r.effects.portrait.skin_smooth = 20.0;
         push("人像", "高级莫兰迪", "低饱灰调 · 温柔极简质感", [[88, 84, 80], [164, 152, 144], [226, 220, 214]], r);
     }
     {
@@ -2472,7 +2611,7 @@ pub fn builtin_presets() -> &'static [BuiltinPreset] {
         r.color.hsl.orange = HslBand { hue: 2.0, saturation: 4.0, luminance: 6.0 };
         r.color.hsl.green = HslBand { hue: 12.0, saturation: -35.0, luminance: -20.0 };
         r.color.grading.shadows = GradeWheel { hue: 210.0, saturation: 16.0, luminance: -8.0 };
-        r.effects.skin_smooth = 16.0; r.effects.eye_enhance = 22.0; r.effects.vignette = -28.0;
+        r.effects.portrait.skin_smooth = 16.0; r.effects.portrait.eye_enhance = 22.0; r.effects.vignette = -28.0;
         push("人像", "暗调情绪人像", "压暗背景 · 聚焦肤色眼神光", [[28, 36, 44], [146, 114, 96], [216, 194, 172]], r);
     }
 
@@ -2694,7 +2833,7 @@ mod tests {
         after.wb.temp = 6100.0;
         after.detail.sharpening = 25.0;
         after.effects.grain = 18.0;
-        after.effects.skin_smooth = 30.0;
+        after.effects.portrait.skin_smooth = 30.0;
         assert!(after.detail_only_modified());
         assert!(after.film_effects_modified());
         assert!(after.portrait_modified());

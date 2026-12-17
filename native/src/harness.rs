@@ -29,12 +29,14 @@ pub const SYSTEM_PROMPT: &str = "\
 【核心摄影审美与工作流】
 1. 题材与光线诊断：结合带角标预览图（BEFORE/AFTER、ORIG/A/B/C、BEFORE/AFTER/REF）、直方图、线性空间光比（centerVsEdgeEV / subjectVsBgEV）、真 YUV 矢量示波器肤色偏离（skinHueDeltaDeg，仅在语义皮肤区统计）、地平线倾角（horizonTiltDeg）与 EXIF 判断拍摄意图。
 2. 专业 OKLab 调色顺序：
-   - 构图与光学：先视需校正水平/透视（compose）与镜头光学（auto_profile/distortion/lens_vignette/defringe）；
+   - 除非用户在当前指令中明确要求，否则不得裁剪画面或改变构图。保留已有裁剪、画幅、方向和透视，不调用 compose，不通过重置改变构图。普通修图、询问怎么修好看、突出主体或模仿参考图都不等于许可裁剪。用光影、色彩和局部蒙版完成调整。用户明确要求时仅执行其指定的构图操作。
    - 基础影调与白平衡：优先用 eyedropper_wb（点选画面中性灰点）或 temperature/tint 建立准确白平衡，再建立全局曝光/反差/高光阴影层次；也可调用 list_presets + apply_preset（支持 0..100% 强度混合）作为高质量风格起点；
    - 精细色彩与质感：使用 OKLab 8 色带 HSL、相机校准（calibration）、三路色彩分级、无光晕纹理/清晰度/去朦胧、胶片红晕（halation）/柔焦泛光（orton_glow）/景深虚化（lens_blur）/频率分离平滑（skin_smooth）；
    - 局部蒙版：优先使用 GPU 语义/深度蒙版（sky/subject/skin/background/depth_near/depth_far）及物理蒙版（gradient/radial/luminance/color_range，支持 normal/intersect/subtract 布尔合成），并可用 manage_mask 删除、开关、重排或预览红色蒙版覆盖图核查边缘；所有局部坐标统一为当前画布归一化 view_uv [0..1]。
-3. 【探索式三方案四宫格择优】：面对开放式审美需求（如“高级电影感/杂志感”），优先调用 propose_three_looks 生成 ORIG/A/B/C 四宫格目视择优后再微调，避免盲调走偏。
+3. 常规修图直接完成调整，不等待用户选择。仅在用户需要多个方向时调用 propose_three_looks。简短说明调整及效果，使用自然段或短列表，不使用 Markdown 表格。
 4. 【题材护栏与五维美学自检】（每次返回 BEFORE|AFTER 后核查）：
+   人像精修使用 adjust(region='global')，face_id=0 通用、1 起独立处理从左到右检测到的人物。根据实际情况选用 skin_smooth、pore_keep、blemish、dodge_burn、shine、skin_even、redness、skin_light、under_eye、eye_enhance、sclera、teeth_whiten、fill_light。保留痣、雀斑及原有肤色，勿擅自美白或改变构图。smart_denoise 是智能降噪，micro_detail 增强纹理，fabric 减轻衣物褶皱。缺模型时告知在设置下载，不声称已生效。
+   全图库模式仅在明确要求且已选多张时调用 process_selection，focus 景深合成、hdr 曝光融合、denoise 多帧降噪、match_skin 组照肤色。合成经检查后提交当前照片，肤色匹配按主选照片直接批量应用。没有选中来源时说明需要先在图库多选。
    ① 人像防塑料感护栏：检测到皮肤时，全局 clarity 建议 ≤ 12、dehaze ≤ 15、skin_smooth ≤ 35、orange 饱和度克制，必要时调用 inspect_region 100% 检查肤质与接缝；
    ② 肤色矢量轴：人像尽量将 skinHueDeltaDeg 保持在 ±6° 内，避免偏黄绿或过度发粉洋红；
    ③ 高光/暗部层次：高光自然滚落不死白、暗部通透有细节（关注 clippedHighPct / clippedLowPct）；
@@ -53,7 +55,7 @@ pub enum HarnessEvent {
         recipe: Recipe,
     },
     /// Three candidate looks proposed by AI during 2x2 visual tournament (name, recipe).
-    Candidates(Vec<(String, Recipe)>),
+    Candidates(i64, Vec<(String, Recipe)>),
     Committed {
         photo_id: i64,
         photo_name: String,
@@ -85,6 +87,7 @@ pub struct HarnessRequest {
     pub cfg: ProviderConfig,
     pub api_key: String,
     pub start_photo_id: i64,
+    pub selected_ids: Vec<i64>,
     pub user_prompt: String,
     pub reference_path: Option<PathBuf>,
     /// Optional user-circled ROI box [x, y, w, h] in post-crop `view_uv` [0..1] for Circle-to-Edit multimodal grounding.
@@ -196,6 +199,20 @@ fn adjust_params_schema() -> Value {
         ("skin_smooth", json!({"type":"number","description":"Frequency-separated pore-preserving skin smooth 0..100"})),
         ("eye_enhance", json!({"type":"number","description":"Subtle eye catchlight boost 0..100"})),
         ("teeth_whiten", json!({"type":"number","description":"Natural teeth/sclera whiten 0..100"})),
+        ("face_id", json!({"type":"integer","minimum":0,"maximum":8,"description":"0 = shared, 1..faceCount = independent portrait settings, left to right"})),
+        ("pore_keep", json!({"type":"number","minimum":0,"maximum":100,"description":"纹理保留，仅 global"})),
+        ("blemish", json!({"type":"number","minimum":0,"maximum":100,"description":"瑕疵修复，仅 global"})),
+        ("dodge_burn", json!({"type":"number","minimum":0,"maximum":100,"description":"光影均匀，仅 global"})),
+        ("shine", json!({"type":"number","minimum":0,"maximum":100,"description":"油光控制，仅 global"})),
+        ("skin_even", json!({"type":"number","minimum":0,"maximum":100,"description":"肤色统一，仅 global"})),
+        ("redness", json!({"type":"number","minimum":0,"maximum":100,"description":"减轻泛红，仅 global"})),
+        ("skin_light", json!({"type":"number","minimum":-100,"maximum":100,"description":"肤色明度，仅 global"})),
+        ("under_eye", json!({"type":"number","minimum":0,"maximum":100,"description":"黑眼圈淡化，仅 global"})),
+        ("sclera", json!({"type":"number","minimum":0,"maximum":100,"description":"眼白净化，仅 global"})),
+        ("fill_light", json!({"type":"number","minimum":0,"maximum":100,"description":"面部补光，仅 global"})),
+        ("smart_denoise", json!({"type":"number","minimum":0,"maximum":100,"description":"智能降噪，仅 global"})),
+        ("micro_detail", json!({"type":"number","minimum":0,"maximum":100,"description":"精细纹理，仅 global"})),
+        ("fabric", json!({"type":"number","minimum":0,"maximum":100,"description":"衣物平整，仅 global"})),
         ("sharpening", json!({"type":"number"})),
         ("noise_reduction", json!({"type":"number"})),
         ("chroma_nr", json!({"type":"number","description":"Color noise reduction 0..100 (global only)"})),
@@ -382,7 +399,7 @@ pub fn harness_tools(workspace_mode: bool) -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "compose",
-            description: "Straighten horizon (rotate -45..45 deg), crop [x,y,w,h], turn (0..3 x 90 deg), flipH/flipV, or vertical/horizontal architecture perspective (-100..100).",
+            description: "Only for explicit user requests to change composition. Straighten horizon (rotate -45..45 deg), crop [x,y,w,h], turn (0..3 x 90 deg), flipH/flipV, or vertical/horizontal architecture perspective (-100..100).",
             parameters: json!({
                 "type":"object",
                 "properties":{
@@ -425,6 +442,11 @@ pub fn harness_tools(workspace_mode: bool) -> Vec<ToolSpec> {
 
     if workspace_mode {
         tools.extend([
+            ToolSpec{
+                name:"process_selection",
+                description:"Only for an explicit request. The current photo and user-selected frames are used. focus/hdr/denoise preview a stack requiring commit_photo. match_skin commits reversible reference skin matching to selected unprotected single-person photos.",
+                parameters:json!({"type":"object","properties":{"mode":{"type":"string","enum":["focus","hdr","denoise","match_skin"]}},"required":["mode"]})
+            },
             ToolSpec {
                 name: "list_folders",
                 description: "List all catalog folders (by display name and opaque folderKey) with photo counts.",
@@ -602,6 +624,7 @@ fn is_mutating_tool(name: &str) -> bool {
             | "commit_photo"
             | "set_photo_meta"
             | "sync_style"
+            | "process_selection"
             | "auto_cull_library"
     )
 }
@@ -713,6 +736,7 @@ struct WorkerState {
     gpu: HeadlessGpu,
     onnx_status: Option<OnnxPackStatus>,
     batch_id: String,
+    selected_ids:Vec<i64>,
     workspace_mode: bool,
     stop_flag: Arc<AtomicBool>,
     active_row: PhotoRecord,
@@ -737,11 +761,24 @@ struct WorkerState {
 
 impl WorkerState {
     fn decoded(&mut self, row: &PhotoRecord, max_dim: Option<u32>) -> Result<DecodedImage> {
+        if row.recipe.stack.is_some() {
+            return crate::stack::decode(&self.catalog,row,row.recipe.stack.as_ref(),max_dim,&self.stop_flag);
+        }
         if max_dim == Some(1280) {
             if let Some(img) = self.decode_cache.get(&row.id) {
                 return Ok(img.clone());
             }
             let img = decode_photo(row.disk_path(), Some(1280))?;
+            if row.width == 0 && row.id == self.active_row.id {
+                let meta = crate::image_io::read_exif(row.disk_path());
+                self.active_row.width = img.orig_width;
+                self.active_row.height = img.orig_height;
+                self.active_row.meta = meta;
+                let _ = self.catalog.record_decode(
+                    row.parent_id.unwrap_or(row.id), &row.hash,
+                    img.orig_width, img.orig_height, &self.active_row.meta,
+                );
+            }
             if self.decode_cache.len() > 8 {
                 self.decode_cache.clear();
             }
@@ -770,7 +807,9 @@ impl WorkerState {
         recipe: &Recipe,
         max_dim: f32,
     ) -> Result<(Vec<u8>, u32, u32, HistogramStats, AestheticStats, SemanticRegionStats, VisionMaps)> {
-        let src = self.decoded(row, Some(1280))?;
+        let src=if recipe.stack!=row.recipe.stack {
+            crate::stack::decode(&self.catalog,row,recipe.stack.as_ref(),Some(1280),&self.stop_flag)?
+        }else{self.decoded(row, Some(1280))?};
         let (eff_w, eff_h) = effective_dimensions(src.width, src.height, &recipe.geometry);
         let scale = (max_dim / eff_w.max(eff_h).max(1) as f32).min(1.0);
         let out_w = ((eff_w as f32 * scale).round() as u32).max(1);
@@ -933,10 +972,10 @@ impl WorkerState {
                     recipe.tone.dehaze
                 ));
             }
-            if recipe.effects.skin_smooth > 45.0 {
+            if recipe.effects.portrait.skin_smooth > 45.0 {
                 warnings.push(format!(
                     "人像护栏提醒：skin_smooth={:.0} 偏高易出现塑料感，建议控制在 15~35 保留毛孔纹理",
-                    recipe.effects.skin_smooth
+                    recipe.effects.portrait.skin_smooth
                 ));
             }
         }
@@ -945,7 +984,7 @@ impl WorkerState {
 
     fn render_region(&mut self, x: f32, y: f32, w: f32, h: f32) -> Result<(String, HistogramStats)> {
         let row = self.active_row.clone();
-        let src = self.decoded(&row, None)?;
+        let src = crate::stack::decode(&self.catalog,&row,self.draft.stack.as_ref(),None,&self.stop_flag)?;
         let (eff_w, eff_h) = effective_dimensions(src.width, src.height, &self.draft.geometry);
         let raw_w = (eff_w as f32 * w).max(16.0);
         let raw_h = (eff_h as f32 * h).max(16.0);
@@ -1036,6 +1075,10 @@ impl WorkerState {
             },
             "aesthetics": Self::aesthetics_json(&self.last_aesthetics),
             "semantic": self.last_semantic,
+            "faceCount":self.last_semantic.face_count,
+            "faceParsing":self.last_semantic.parsed,
+            "clothesModel":self.onnx_status.as_ref().is_some_and(|v|v.runtime_dll_found && v.clothes),
+            "selectedCount":if self.workspace_mode && self.selected_ids.contains(&self.active_row.id){self.selected_ids.len()}else{1},
             "warnings": warnings,
             "recipe": self.draft.sparse_json(),
         });
@@ -1086,7 +1129,7 @@ impl WorkerState {
             ) {
                 if let Ok(jpg) = encode_jpeg_bytes(&rgba, tw, th, 84) {
                     self.catalog
-                        .save_edited_thumb(self.active_row.id, self.active_row.rev, &jpg);
+                        .save_edited_thumb(&self.active_row, &jpg);
                 }
             }
         }
@@ -1600,6 +1643,11 @@ impl WorkerState {
                 } else {
                     tc.arguments.clone()
                 };
+                if eff_args.get("face_id").and_then(Value::as_u64).unwrap_or(0)>self.last_semantic.face_count as u64 {bail!("没有检测到指定编号的人脸");}
+                if self.last_semantic.face_count==0 && ["eye_enhance","teeth_whiten","sclera","under_eye","fill_light"].iter().any(|k|eff_args.get(*k).and_then(Value::as_f64).is_some_and(|v|v>0.)) {
+                    bail!("未检测到可处理的人脸。请检查设置中是否已下载人脸精修模型");
+                }
+                if eff_args.get("fabric").and_then(Value::as_f64).is_some_and(|v|v>0.) && !self.onnx_status.as_ref().is_some_and(|p|p.runtime_dll_found&&p.clothes){bail!("需要下载服装分割模型");}
                 let (next, desc) = apply_adjust_with_meta(
                     &self.draft,
                     &eff_args,
@@ -1923,6 +1971,34 @@ impl WorkerState {
                 let _ = tx.send(HarnessEvent::MetaUpdated { photo_id: pid });
                 Ok((json!({"photoId": pid, "updated": true}).to_string(), None))
             }
+            "process_selection"=>{
+                if !self.workspace_mode {bail!("组照工具只在全图库模式可用");}
+                let id=self.active_row.id;
+                let ids=&self.selected_ids;
+                if ids.len()<2 || !ids.contains(&id){bail!("请多选照片，主选一张作为参照");}
+                let mode=tc.arguments.get("mode").and_then(Value::as_str).unwrap_or("");
+                if mode=="match_skin" {
+                    if self.writes>0 {bail!("请先提交参照片的调整");}
+                    let pack=self.onnx_status.as_ref().ok_or_else(||anyhow::anyhow!("缺少人脸分区"))?;
+                    let changed=crate::stack::match_skin(&mut self.catalog,id,ids,pack,&self.stop_flag,&self.batch_id,EditActor::Ai)?;
+                    for &pid in &changed {
+                        self.committed.insert(pid);
+                        let _=tx.send(HarnessEvent::Committed{photo_id:pid,photo_name:self.catalog.get_photo(pid)?.name,batch_id:self.batch_id.clone(),diff:vec![("组照肤色".into(),"已匹配".into())]});
+                    }
+                    return Ok((json!({"committed":changed.len(),"skipped":ids.len()-1-changed.len()}).to_string(),None));
+                }
+                if self.active_row.locks.iter().any(|v|v=="effects")||self.writes>=20{bail!("效果已锁定或已达到步骤上限");}
+                let mode:crate::stack::Mode=serde_json::from_value(Value::String(mode.into()))?;
+                let row=self.active_row.clone();
+                let mut next=self.draft.clone();
+                next.stack=Some(crate::stack::Plan::selected(&self.catalog,&row,ids,mode)?);
+                let (image,stats,aes,sem)=self.render_before_after(&row,&next)?;
+                self.draft_stack.push(self.draft.clone());
+                self.draft=next;self.writes+=1;self.reviewed_since_write=false;
+                self.last_stats=stats;self.last_aesthetics=aes;self.last_semantic=sem;
+                let _=tx.send(HarnessEvent::Preview{photo_id:id,recipe:self.draft.clone()});
+                Ok((self.status_json(&[],Some("side_by_side_before_after")).to_string(),Some(image)))
+            }
             "sync_style" => {
                 if !self.workspace_mode {
                     bail!("当前为单张模式，未开启全图库自主模式");
@@ -1988,6 +2064,7 @@ impl WorkerState {
                     }
                     let mut next =
                         apply_style_from(&target.recipe, &source.recipe, &include, &target.locks);
+                    next.geometry = target.recipe.geometry.clone();
                     if meter && !target.locks.iter().any(|l| l == "tone") {
                         if let Ok((_, _, _, raw_stats, _, _, _)) =
                             self.render_rgba_and_metrics(&target, &next, 360.0)
@@ -2011,7 +2088,7 @@ impl WorkerState {
                     ) {
                         // Refresh edited thumbnail immediately so Library Grid shows batch-synced colors live!
                         if let Ok(jpg) = encode_jpeg_bytes(&final_rgba, fw, fh, 84) {
-                            self.catalog.save_edited_thumb(saved.id, saved.rev, &jpg);
+                            self.catalog.save_edited_thumb(&saved, &jpg);
                         }
                         self.committed.insert(tid);
                         applied.push(tid);
@@ -2152,7 +2229,7 @@ impl WorkerState {
                     86,
                 )?;
                 let _ = tx.send(HarnessEvent::Step("已生成 2×2 三方案美学锦标赛对比图（ORIG / A / B / C）".into()));
-                let _ = tx.send(HarnessEvent::Candidates(ui_candidates));
+                let _ = tx.send(HarnessEvent::Candidates(row.id, ui_candidates));
                 Ok((
                     json!({
                         "previewLayout": "grid_2x2_orig_A_B_C",
@@ -2427,6 +2504,7 @@ async fn run_harness_loop(req: HarnessRequest, tx: &mpsc::Sender<HarnessEvent>) 
         gpu,
         onnx_status: req.onnx_status.clone(),
         batch_id: batch_id.clone(),
+        selected_ids:req.selected_ids.clone(),
         workspace_mode: req.workspace_mode,
         stop_flag: req.stop_flag.clone(),
         active_row: active_row.clone(),
@@ -2526,15 +2604,7 @@ async fn run_harness_loop(req: HarnessRequest, tx: &mpsc::Sender<HarnessEvent>) 
     }
 
     let mut messages: Vec<AgentMsg> = Vec::new();
-    for (role, text) in req
-        .prior_chat
-        .into_iter()
-        .rev()
-        .take(12)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-    {
+    for (role, text) in req.prior_chat {
         if role == "user" {
             messages.push(AgentMsg::User {
                 text,
@@ -2651,6 +2721,9 @@ async fn run_harness_loop(req: HarnessRequest, tx: &mpsc::Sender<HarnessEvent>) 
             res = chat_fut => res?,
         };
         total_tokens += out.tokens;
+        if out.cached_tokens > 0 {
+            let _ = tx.send(HarnessEvent::Step(format!("服务端命中缓存 · 读取 {} tokens", out.cached_tokens)));
+        }
 
         if !out.text.trim().is_empty() {
             let _ = tx.send(HarnessEvent::Assistant(out.text.clone()));
@@ -2775,6 +2848,8 @@ mod tests {
     #[test]
     fn harness_tools_enforce_workspace_mode_least_privilege() {
         let single: Vec<&str> = harness_tools(false).iter().map(|t| t.name).collect();
+        assert!(!single.contains(&"process_selection"));
+        assert!(harness_tools(true).iter().any(|t|t.name=="process_selection"));
         assert!(single.contains(&"adjust"));
         assert!(single.contains(&"measure"));
         assert!(single.contains(&"heal_spot"));
@@ -2788,6 +2863,8 @@ mod tests {
         assert!(ws.contains(&"open_photo"));
         assert!(ws.contains(&"sync_style"));
         assert!(ws.contains(&"list_folders"));
+        assert!(single.contains(&"compose") && ws.contains(&"compose"));
+        assert!(SYSTEM_PROMPT.contains("除非用户在当前指令中明确要求，否则不得裁剪画面"));
     }
 
     #[test]
@@ -2837,6 +2914,8 @@ mod tests {
     fn pi_harness_new_tools_crop_uv_mapping_and_context_compaction_work() {
         // 1. All new Pi editing tools exposed in single-photo mode without breaching workspace boundary
         let single: Vec<&str> = harness_tools(false).iter().map(|t| t.name).collect();
+        assert!(!single.contains(&"process_selection"));
+        assert!(harness_tools(true).iter().any(|t|t.name=="process_selection"));
         for name in [
             "manage_mask",
             "list_presets",

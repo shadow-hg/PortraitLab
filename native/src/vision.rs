@@ -1,3 +1,6 @@
+mod portrait;
+mod lifecycle;
+pub use lifecycle::{idle_seconds, set_idle_seconds, resident_models, release_models, shutdown_models};
 use crate::image_io::{
     compute_aesthetic_stats, compute_histogram, linear_to_srgb, rasterize_brush_mask, srgb_to_linear,
     DecodedImage,
@@ -10,11 +13,12 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-/// Cached ONNX Runtime environment & loaded DirectML sessions (initialized ONCE per process, never per-frame!).
+/// Lazily initialized environment. All model calls use the same guarded session store.
 struct OnnxSessionCache {
     env: Option<ort::environment::Environment>,
     dll_path: Option<PathBuf>,
-    sessions: HashMap<PathBuf, ort::session::Session>,
+    sessions: HashMap<PathBuf, lifecycle::Entry>,
+    watching: bool,
     last_error: Option<String>,
     active_provider: String,
 }
@@ -25,6 +29,7 @@ impl Default for OnnxSessionCache {
             env: None,
             dll_path: None,
             sessions: HashMap::new(),
+            watching: false,
             last_error: None,
             active_provider: "内置视觉引擎".into(),
         }
@@ -38,28 +43,32 @@ fn onnx_cache() -> &'static Mutex<OnnxSessionCache> {
 
 pub fn onnx_last_error() -> Option<String> {
     onnx_cache()
-        .lock()
+        .try_lock()
         .ok()
         .and_then(|c| c.last_error.clone())
 }
 
 pub fn onnx_active_provider() -> String {
     onnx_cache()
-        .lock()
+        .try_lock()
         .ok()
         .map(|c| c.active_provider.clone())
         .unwrap_or_else(|| "内置视觉引擎".into())
 }
 
 /// Status of optional local ONNX Runtime + DirectML neural vision model pack.
-/// Only exposes models that are ACTUALLY implemented end-to-end (`depth.onnx`, `seg.onnx`, `lama.onnx`).
+/// Scanning does not create inference sessions.
 #[derive(Debug, Clone, Default)]
 pub struct OnnxPackStatus {
     pub models_dir: PathBuf,
     pub runtime_dll_found: bool,
+    pub portrait: bool,
+    pub clothes: bool,
     pub depth_model: bool,
     pub seg_model: bool,
     pub lama_model: bool,
+    pub warnings: Vec<String>,
+    pub custom: Vec<String>,
 }
 
 fn bilinear_resize_rgb(src: &[[f32; 3]], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<[f32; 3]> {
@@ -143,23 +152,84 @@ fn infer_model_hw(session: &ort::session::Session, fallback_h: usize, fallback_w
 }
 
 impl OnnxPackStatus {
-    pub fn scan(catalog_root: &Path) -> Self {
-        let models_dir = catalog_root.join("models");
-        let _ = std::fs::create_dir_all(&models_dir);
-        let exe_dir = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.to_path_buf()));
-        let runtime_dll_found = models_dir.join("onnxruntime.dll").exists()
-            || exe_dir
-                .as_ref()
-                .is_some_and(|d| d.join("onnxruntime.dll").exists());
-        Self {
-            depth_model: models_dir.join("depth.onnx").exists(),
-            seg_model: models_dir.join("seg.onnx").exists(),
-            lama_model: models_dir.join("lama.onnx").exists(),
-            runtime_dll_found,
-            models_dir,
+    /// Request only the maps an edit uses. LaMa is independently invoked only
+    /// for non-empty inpaint strokes. An idle timer governs session lifetime,
+    /// not the lifetime of the computed maps uploaded for this photo.
+    pub fn for_edit(&self, recipe:&Recipe, analyze_faces:bool) -> Self {
+        use crate::recipe::{MaskKind,SemanticTarget};
+        let mut pack=self.clone();
+        let fx=&recipe.effects;
+        let mut portrait=analyze_faces || fx.portrait!=Default::default() ||
+            !fx.faces.is_empty() || fx.skin_shift!=[0.;3];
+        let mut depth=fx.lens_blur>0. || fx.depth_haze>0.;
+        let mut subject=false;
+        for layer in recipe.layers.iter().filter(|l|l.enabled && l.kind==MaskKind::Semantic){
+            match layer.semantic{
+                SemanticTarget::Skin => portrait=true,
+                SemanticTarget::DepthNear|SemanticTarget::DepthFar =>depth=true,
+                SemanticTarget::Subject|SemanticTarget::Background=>subject=true,
+                SemanticTarget::Sky=>(),
+            }
         }
+        pack.portrait &= portrait;
+        pack.clothes &= fx.fabric>0. || (pack.portrait && recipe.portrait_modified());
+        pack.seg_model &= subject;
+        pack.depth_model &= depth;
+        pack
+    }
+
+    pub fn map_bits(&self)->u8 {
+        if !self.runtime_dll_found {return 0}
+        self.portrait as u8 | ((self.clothes as u8)<<1) | ((self.depth_model as u8)<<2) | ((self.seg_model as u8)<<3)
+    }
+
+    pub fn installed(&self, i:usize)->bool {
+        [self.portrait,self.clothes,self.seg_model,self.depth_model,self.lama_model]
+            .get(i).copied().unwrap_or(false)
+    }
+
+    pub fn scan(catalog_root: &Path) -> Self {
+        use crate::models::{BUNDLES,RUNTIME};
+        use std::io::Read;
+        let dir=catalog_root.join("models");
+        let _=std::fs::create_dir_all(&dir);
+        let mut out=Self{models_dir:dir.clone(),..Self::default()};
+        if let Some(dll)=out.resolve_dll_path(){
+            // Preserve preconfigured DirectML installations. Never execute a
+            // renamed wheel, HTML error page or a mismatched automatic DLL.
+            out.runtime_dll_found=dll.parent().is_some_and(|d|
+                RUNTIME.verify(d) || (d.join("DirectML.dll").is_file() && dll.is_file()));
+            if !out.runtime_dll_found {out.warnings.push("运行库版本不匹配，请使用下方说明中的 onnxruntime.dll".into());}
+        }
+        for (i,bundle) in BUNDLES.iter().enumerate(){
+            let mut count=0;
+            for a in bundle.files {
+                let path=dir.join(a.name);
+                if !path.exists(){continue}
+                if a.verify(&dir) {count+=1;continue}
+                // Local users may supply compatible ONNX exports. Check the
+                // ModelProto ir_version prefix without allocating a session.
+                let mut prefix=[0u8;2];
+                let custom=path.is_file() && !path.is_symlink() &&
+                    path.metadata().is_ok_and(|m|m.len()>1024) &&
+                    std::fs::File::open(&path).and_then(|mut f|f.read_exact(&mut prefix)).is_ok() &&
+                    prefix[0]==8 && prefix[1]>0;
+                if custom {
+                    out.custom.push(a.name.into());
+                    count+=1;
+                } else {
+                    out.warnings.push(format!("{} 文件无效，已跳过。请确认已下载完整的 ONNX 文件。",a.name));
+                }
+            }
+            if count>0 && count<bundle.files.len(){
+                let missing=bundle.files.iter().filter(|a|!dir.join(a.name).is_file()).map(|a|a.name).collect::<Vec<_>>();
+                if !missing.is_empty(){out.warnings.push(format!("{} 缺少 {}",bundle.title,missing.join("、")));}
+            }
+            if count==bundle.files.len(){
+                match i {0=>out.portrait=true,1=>out.clothes=true,2=>out.seg_model=true,3=>out.depth_model=true,4=>out.lama_model=true,_=>()}
+            }
+        }
+        out
     }
 
     fn resolve_dll_path(&self) -> Option<PathBuf> {
@@ -182,13 +252,14 @@ impl OnnxPackStatus {
         if cache.env.is_none() {
             let init_res = ort::init_from(dll_path)
                 .map_err(|e| format!("加载 onnxruntime.dll 失败: {e}"))?;
+            let dml = dll_path.with_file_name("DirectML.dll").is_file();
+            let init_res = if dml {init_res.with_execution_providers([ort::ep::DirectML::default().build()])} else {init_res};
             let env = init_res
-                .with_execution_providers([ort::ep::DirectML::default().build()])
                 .build()
                 .map_err(|e| format!("初始化 ONNX Runtime 环境失败: {e}"))?;
             cache.env = Some(env);
             cache.dll_path = Some(dll_path.to_path_buf());
-            cache.active_provider = "DirectML / ONNX Runtime".into();
+            cache.active_provider = if dml {"DirectML 优先"}else{"ONNX Runtime · CPU"}.into();
         }
         if !cache.sessions.contains_key(model_path) {
             let env = cache
@@ -197,13 +268,15 @@ impl OnnxPackStatus {
                 .ok_or_else(|| "ONNX Runtime 环境未初始化".to_string())?;
             let sess = ort::session::Session::builder(env)
                 .map_err(|e| format!("创建 ONNX SessionBuilder 失败: {e}"))?
+                .with_intra_threads(4).map_err(|e|e.to_string())?
+                .with_memory_pattern(false).map_err(|e|e.to_string())?
                 .commit_from_file(model_path)
                 .map_err(|e| format!("加载 {} 失败: {e}", model_path.display()))?;
-            cache.sessions.insert(model_path.to_path_buf(), sess);
+            cache.sessions.insert(model_path.to_path_buf(),lifecycle::Entry{session:sess,last:std::time::Instant::now()});
         }
         cache
             .sessions
-            .get_mut(model_path)
+            .get_mut(model_path).map(|entry|&mut entry.session)
             .ok_or_else(|| "无法获取缓存的 ONNX Session".into())
     }
 
@@ -228,9 +301,10 @@ impl OnnxPackStatus {
             return None;
         }
         let dll_path = self.resolve_dll_path()?;
-        let mut cache = onnx_cache().lock().ok()?;
+        let mut inference=lifecycle::enter(&model_path).ok()?;
+        let cache=&mut *inference.guard;
         let res: Result<Vec<f32>, String> = (|| {
-            let session = Self::ensure_session(&mut cache, &dll_path, &model_path)?;
+            let session = Self::ensure_session(cache, &dll_path, &model_path)?;
             let (in_h, in_w) = infer_model_hw(session, h, w, multiple);
             let resized = bilinear_resize_rgb(rgb_srgb, w, h, in_w, in_h);
             let plane = in_w * in_h;
@@ -297,9 +371,10 @@ impl OnnxPackStatus {
             return None;
         }
         let dll_path = self.resolve_dll_path()?;
-        let mut cache = onnx_cache().lock().ok()?;
+        let mut inference=lifecycle::enter(&model_path).ok()?;
+        let cache=&mut *inference.guard;
         let res: Result<Vec<[f32; 3]>, String> = (|| {
-            let session = Self::ensure_session(&mut cache, &dll_path, &model_path)?;
+            let session = Self::ensure_session(cache, &dll_path, &model_path)?;
             let (in_h, in_w) = infer_model_hw(session, 512, 512, 8);
             let resized_rgb = bilinear_resize_rgb(rgb_srgb, w, h, in_w, in_h);
             let resized_mask = bilinear_resize_plane(mask_bin, w, h, in_w, in_h);
@@ -363,10 +438,15 @@ pub struct VisionMaps {
     pub height: u32,
     pub rgba: Vec<u8>,
     pub stats: SemanticRegionStats,
+    pub features: Vec<u8>,
+    pub tone: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct SemanticRegionStats {
+    pub face_count: u8,
+    pub parsed: bool,
+    pub skin_lab: [f32;3],
     pub sky_pct: f32,
     pub sky_luma: f32,
     pub sky_clip_pct: f32,
@@ -392,7 +472,7 @@ pub fn linear_rgb_to_oklab(r: f32, g: f32, b: f32) -> [f32; 3] {
     ]
 }
 
-fn box_blur_f32(src: &[f32], w: usize, h: usize, radius: usize) -> Vec<f32> {
+pub(crate) fn box_blur_f32(src: &[f32], w: usize, h: usize, radius: usize) -> Vec<f32> {
     if radius == 0 || w < 2 || h < 2 {
         return src.to_vec();
     }
@@ -575,6 +655,7 @@ pub fn compute_semantic_stats_on_rgba(
     let bg_lin = if bg_w > 1.0 { (bg_lin_sum / bg_w) as f32 } else { 0.14 };
     let subject_vs_bg_ev = ((subj_lin.max(0.004) / bg_lin.max(0.004)).log2() * 100.0).round() / 100.0;
     SemanticRegionStats {
+        face_count: vmaps.stats.face_count, parsed: vmaps.stats.parsed, skin_lab: vmaps.stats.skin_lab,
         sky_pct: ((sky_w * 100.0 / total) * 10.0).round() as f32 / 10.0,
         sky_luma: (sky_luma * 100.0).round() / 100.0,
         sky_clip_pct: if sky_w > 1.0 {
@@ -816,8 +897,8 @@ pub fn compute_vision_maps_oriented(
             &rgb_norm,
             w,
             h,
-            [0.5, 0.5, 0.5],
-            [1.0, 1.0, 1.0],
+            [0.485, 0.456, 0.406],
+            [0.229, 0.224, 0.225],
             32,
         )?;
         let mn = raw_s.iter().copied().fold(f32::INFINITY, f32::min);
@@ -926,6 +1007,7 @@ pub fn compute_vision_maps_oriented(
     let subject_vs_bg_ev = ((subj_lin.max(0.004) / bg_lin.max(0.004)).log2() * 100.0).round() / 100.0;
 
     let stats = SemanticRegionStats {
+        face_count: 0, parsed:false, skin_lab:[0.;3],
         sky_pct: ((sky_w * 100.0 / total) * 10.0).round() as f32 / 10.0,
         sky_luma: (sky_luma * 100.0).round() / 100.0,
         sky_clip_pct: if sky_w > 1.0 {
@@ -940,12 +1022,16 @@ pub fn compute_vision_maps_oriented(
         subject_vs_bg_ev,
     };
 
-    VisionMaps {
-        width: w as u32,
-        height: h as u32,
-        rgba,
-        stats,
+    let mut maps=VisionMaps {
+        width: w as u32, height: h as u32, rgba, stats,
+        features:Vec::new(),tone:Vec::new(),
+    };
+    if let Some(pack)=onnx_pack.filter(|p|p.runtime_dll_found && (p.portrait||p.clothes)){
+        if let Err(err)=portrait::refine(&mut maps,decoded,pack,auto_gain) {
+            if let Ok(mut cache)=onnx_cache().lock(){cache.last_error=Some(format!("分区推理失败 {err}"));}
+        }
     }
+    maps
 }
 
 /// Large-area non-destructive object removal:

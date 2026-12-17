@@ -121,7 +121,7 @@ pub struct GpuParams {
     pub lut0: [f32; 4],
     /// [lut_domain_max.x, lut_domain_max.y, lut_domain_max.z, output_linear]
     pub lut1: [f32; 4],
-    /// [lut_size, show_clipping, _pad0, _pad1]
+    /// [lut_size, show_clipping, temporary viewport quarter turns, _pad1]
     pub flags_ex: [f32; 4],
     /// [distortion/100, lens_vignette/100, defringe/100, chroma_nr/100]
     pub optics0: [f32; 4],
@@ -139,6 +139,9 @@ pub struct GpuParams {
     pub fx0: [f32; 4],
     /// Portrait & Atmosphere FX: [depth_haze/100, skin_smooth/100, eye_enhance/100, teeth_whiten/100]
     pub fx1: [f32; 4],
+    pub spatial: [f32;4],
+    pub skin_shift: [f32;4],
+    pub portrait: [[[f32;4];4];crate::recipe::FACE_LIMIT+1],
     /// 8 HSL bands: [hue/100, sat/100, lum/100, 0]
     pub hsl: [[f32; 4]; 8],
     /// 3 Grading wheels (shadows, midtones, highlights): [hue_deg, sat/100, lum/100, 0]
@@ -249,12 +252,19 @@ impl GpuParams {
             recipe.effects.lens_blur / 100.0,
             recipe.effects.focus_depth.clamp(0.0, 1.0),
         ];
-        p.fx1 = [
-            recipe.effects.depth_haze / 100.0,
-            recipe.effects.skin_smooth / 100.0,
-            recipe.effects.eye_enhance / 100.0,
-            recipe.effects.teeth_whiten / 100.0,
-        ];
+        let e=&recipe.effects;
+        p.fx1 = [e.depth_haze/100.0,0.,0.,0.];
+        p.spatial=[e.smart_denoise/100.,e.micro_detail/100.,e.fabric/100.,0.];
+        p.skin_shift=[e.skin_shift[0].clamp(-0.6,0.6),e.skin_shift[1].clamp(-0.05,0.05),e.skin_shift[2].clamp(-0.05,0.05),0.];
+        for (i,params) in p.portrait.iter_mut().enumerate() {
+            let pt=e.faces.get(&(i as u8)).unwrap_or(&e.portrait);
+            *params=[
+                [pt.skin_smooth,pt.pore_keep,pt.blemish,pt.dodge_burn],
+                [pt.shine,pt.skin_even,pt.redness,pt.skin_light],
+                [pt.under_eye,pt.eye_enhance,pt.sclera,pt.teeth_whiten],
+                [pt.fill_light,0.,0.,0.],
+            ].map(|v|v.map(|n|(n/100.).clamp(-1.,1.)));
+        }
         for (i, s) in recipe.spots.iter().take(MAX_GPU_SPOTS).enumerate() {
             p.spots[i] = GpuSpot {
                 coords: [s.dst[0], s.dst[1], s.src[0], s.src[1]],
@@ -547,6 +557,9 @@ struct GpuParams {
     bw1: vec4<f32>,
     fx0: vec4<f32>,
     fx1: vec4<f32>,
+    spatial: vec4<f32>,
+    skin_shift: vec4<f32>,
+    portrait: array<array<vec4<f32>, 4>,9>,
     hsl: array<vec4<f32>, 8>,
     grading: array<vec4<f32>, 3>,
     masks: array<GpuMask, 16>,
@@ -560,7 +573,7 @@ struct GpuParams {
 @group(0) @binding(4) var<uniform> P: GpuParams;
 @group(0) @binding(5) var blur_tex: texture_2d<f32>;
 @group(0) @binding(6) var brush_tex: texture_2d_array<f32>;
-@group(0) @binding(7) var sem_tex: texture_2d<f32>;
+@group(0) @binding(7) var sem_tex: texture_2d_array<f32>;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -833,7 +846,7 @@ fn eval_mask_raw(m: GpuMask, mi: i32, photo_uv: vec2<f32>, suv: vec2<f32>, c: ve
         w = textureSampleLevel(brush_tex, src_sampler, photo_uv, mi, 0.0).r;
     } else if (kind == 5) {
         // Real semantic / depth GPU mask (R=Sky, G=Subject, B=Skin, A=Depth[0=near..1=far])
-        let sem = textureSampleLevel(sem_tex, src_sampler, suv, 0.0);
+        let sem = textureSampleLevel(sem_tex, src_sampler, suv, 0, 0.0);
         let sem_target = i32(m.range.x + 0.5);
         var s = 0.0;
         if (sem_target == 0) {
@@ -912,7 +925,13 @@ fn finalize_output(c_srgb: vec3<f32>, view_uv: vec2<f32>) -> vec4<f32> {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    let view_uv = P.view.xy + in.uv * P.view.zw;
+    // Screen-only rotation is applied after all photo-space edits. Offscreen
+    // renders leave flags_ex.z at zero. Split comparison stays screen aligned.
+    var view_uv = P.view.xy + in.uv * P.view.zw;
+    let display_turn = i32(P.flags_ex.z + 0.5);
+    if (display_turn == 1) { view_uv=vec2<f32>(view_uv.y,1.0-view_uv.x); }
+    else if (display_turn == 2) { view_uv=vec2<f32>(1.0)-view_uv; }
+    else if (display_turn == 3) { view_uv=vec2<f32>(1.0-view_uv.y,view_uv.x); }
     let photo_uv = P.crop.xy + view_uv * P.crop.zw;
     let suv = photo_to_source_uv(photo_uv);
     let out_of_bounds = suv.x < 0.0 || suv.x > 1.0 || suv.y < 0.0 || suv.y > 1.0;
@@ -979,8 +998,30 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let s_d = mix(max(textureSampleLevel(src_tex, src_sampler, suv + vec2<f32>(0.0, t.y), 0.0).rgb, vec3<f32>(0.0)) * opt_gain, raw_lin, healed_w);
     let s_u = mix(max(textureSampleLevel(src_tex, src_sampler, suv - vec2<f32>(0.0, t.y), 0.0).rgb, vec3<f32>(0.0)) * opt_gain, raw_lin, healed_w);
 
-    // 1a. Dedicated Chrominance Noise Reduction (wipes out high-ISO color blotches while preserving 100% luma sharpness!)
     var lin = raw_lin;
+    // Signal-dependent bilateral denoise with variance shrinkage, before exposure.
+    if P.spatial.x>0.001 {
+        let level=P.spatial.x;
+        let y0=luma709(raw_lin);
+        let sigma=(0.005+0.064*sqrt(max(y0,0.0)))*(0.5+level);
+        var acc=raw_lin;
+        var weight=1.0;
+        var variance=0.0;
+        for(var j=0;j<12;j=j+1) {
+            let a=f32(j)*2.399963;
+            let offset=t*sqrt(1.0+f32(j)*0.55)*vec2<f32>(cos(a),sin(a));
+            let q=textureSampleLevel(src_tex,src_sampler,suv+offset,0.0).rgb*opt_gain;
+            let delta=luma709(q)-y0;
+            let wgt=exp(-0.5*delta*delta/(sigma*sigma));
+            variance+=wgt*delta*delta;
+            acc+=wgt*q;
+            weight+=wgt;
+        }
+        let ratio=clamp(weight*sigma*sigma/(variance+0.000001),0.0,1.0);
+        lin=mix(lin,acc/weight,ratio*level*(1.0-healed_w));
+    }
+
+    // 1a. Dedicated Chrominance Noise Reduction (wipes out high-ISO color blotches while preserving 100% luma sharpness!)
     if (P.optics0.w > 0.001) {
         let cnr = clamp(P.optics0.w, 0.0, 1.0);
         let y_cur = luma709(lin);
@@ -1022,7 +1063,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     // 2. Linear Exposure + Luminance-Preserving White Balance + Camera Calibration 3x3 Matrix
-    let sem_sample = textureSampleLevel(sem_tex, src_sampler, suv, 0.0);
+    let sem_sample = textureSampleLevel(sem_tex, src_sampler, suv, 0, 0.0);
     let exp_mul = exp2(P.tone0.x);
     let wb = wb_gain(P.tone2.y, P.tone2.z);
     let lin_mul = wb * exp_mul;
@@ -1044,7 +1085,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 let ang = f32(bi) * golden;
                 let off = vec2<f32>(cos(ang), sin(ang)) * rad_uv * f;
                 let suv2 = clamp(suv + off, vec2<f32>(0.0), vec2<f32>(1.0));
-                let d2 = textureSampleLevel(sem_tex, src_sampler, suv2, 0.0).a;
+                let d2 = textureSampleLevel(sem_tex, src_sampler, suv2, 0, 0.0).a;
                 // Foreground bleed protection: crisp foreground does not bleed into far background
                 let fg_ok = smoothstep(-0.08, 0.12, abs(d2 - P.fx0.w) - 0.04);
                 let sample_c = apply_camera_calibration(max(textureSampleLevel(src_tex, src_sampler, suv2, 0.0).rgb * opt_gain * lin_mul, vec3<f32>(0.0)));
@@ -1060,17 +1101,84 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let fine_avg_lin = apply_camera_calibration(max(0.25 * (s_r + s_l + s_d + s_u) * lin_mul, vec3<f32>(0.0)));
     let wide_avg_lin = apply_camera_calibration(max(wide_blur_lin * lin_mul, vec3<f32>(0.0)));
 
-    // 2c. Frequency-Separated Pore-Preserving Portrait Skin Smoothing (gated by semantic Skin map!)
-    if (P.fx1.y > 0.005 && sem_sample.b > 0.05) {
-        let skin_w = smoothstep(0.15, 0.65, sem_sample.b) * clamp(P.fx1.y, 0.0, 1.0);
-        // Preserve high-frequency pore detail (lin - fine_avg_lin), smooth only low-frequency uneven blotches!
-        let hf_pores = lin - fine_avg_lin;
-        let smooth_low = mix(fine_avg_lin, wide_avg_lin, skin_w * 0.52);
-        // Protect strong edges (eyes, brows, nostrils, lips) via luminance edge damping
-        let edge_skin = abs(luma709(lin) - luma709(fine_avg_lin));
-        let edge_keep = 1.0 - smoothstep(0.015, 0.075, edge_skin);
-        lin = max(mix(lin, smooth_low + hf_pores * (1.0 - skin_w * 0.25), skin_w * edge_keep), vec3<f32>(0.0));
+    // Adaptive multi-scale retouch. All masks follow the same inverse geometry as the source.
+    let feature = textureSampleLevel(sem_tex,src_sampler,suv,1,0.0);
+    let material = textureSampleLevel(sem_tex,src_sampler,suv,2,0.0);
+    let tex_size = textureDimensions(sem_tex);
+    let coord = vec2<i32>(clamp(suv * vec2<f32>(tex_size),vec2<f32>(0.0),vec2<f32>(tex_size)-1.0));
+    let person = min(8u,u32(round(textureLoad(sem_tex,coord,1,0).a * 255.0)));
+    let smooth_ctl = P.portrait[person][0];
+    let color_ctl = P.portrait[person][1];
+    let eye_ctl = P.portrait[person][2];
+    let fill = P.portrait[person][3].x;
+    let guard = abs(luma709(lin) - luma709(wide_avg_lin)) / sqrt(max(luma709(wide_avg_lin),0.025));
+    let skin = sem_sample.b * (1.0-smoothstep(0.065,0.235,guard));
+    let base_y = luma709(lin);
+    let fine_y = luma709(fine_avg_lin);
+    let wide_y = luma709(wide_avg_lin);
+    let scale_y = sqrt(max(base_y,0.012));
+    let edge_protect = 1.0 - smoothstep(0.036,0.165,abs(base_y-fine_y)/scale_y);
+    let fabric = P.spatial.z * material.r;
+    let pt_active = smooth_ctl.x + smooth_ctl.z + smooth_ctl.w + dot(abs(color_ctl),vec4<f32>(1.0)) + fill + eye_ctl.x + dot(abs(P.skin_shift.xyz),vec3<f32>(1.0));
+    if (fabric>0.001 || (skin>0.0 && pt_active>0.0001)) {
+        // Edge-aware ring samples from the coarse scale keep cheek shadows and silhouettes separate.
+        let dims=vec2<f32>(textureDimensions(src_tex));
+        let step_uv = max(dims.x,dims.y)*0.0075/dims;
+        var sum = wide_avg_lin;
+        var weights = 1.0;
+        for(var n=0;n<8;n=n+1) {
+            let a=f32(n)*0.78539816;
+            let q=suv+step_uv*vec2<f32>(cos(a),sin(a));
+            let around=textureSampleLevel(blur_tex,src_sampler,q,0.0).rgb;
+            let value=apply_camera_calibration(max(around*opt_gain*lin_mul,vec3<f32>(0.0)));
+            let dif=(luma709(value)-wide_y)/(0.115*scale_y+0.006);
+            let local_mask=select(textureSampleLevel(sem_tex,src_sampler,q,0,0.0).b, textureSampleLevel(sem_tex,src_sampler,q,2,0.0).r, fabric>0.001);
+            let wgt=local_mask/(1.0+dif*dif);
+            sum+=value*wgt;
+            weights+=wgt;
+        }
+        let coarse=sum/weights;
+        let coarse_y=luma709(coarse);
+        let micro=lin-fine_avg_lin;
+        let mid=fine_avg_lin-wide_avg_lin;
+        let shape=wide_avg_lin-coarse;
+        // Selective band attenuation, keeping the original high frequency residual.
+        let atten = skin*smooth_ctl.x*edge_protect*0.59;
+        lin-=atten*((1.0-smooth_ctl.y)*micro+0.75*mid+0.25*shape);
+        if fabric>0.001 {
+            let crease = (fine_y-coarse_y)/scale_y;
+            let gate = edge_protect*(1.0-smoothstep(0.10,0.32,abs(crease)));
+            lin*=1.0-fabric*gate*clamp(0.74*(fine_y-coarse_y)/(base_y+0.035),-0.4,0.45);
+        }
+        if skin>0.0 && pt_active>0.0001 {
+            // Prefer reddish, localized outliers over neutral/dark marks such as beauty spots.
+            let lab=lin_to_oklab(max(lin,vec3<f32>(0.0)));
+            let local=lin_to_oklab(max(coarse,vec3<f32>(0.0)));
+            let median=select(local.yz,material.ba-0.5,material.g>0.02);
+            let redness = max(0.0,lab.y-median.x);
+            let red_spot = smoothstep(0.006,0.043,lab.y-local.y+0.15*redness);
+            let contrast = abs(fine_y-coarse_y)/scale_y;
+            let blemish = smooth_ctl.z * red_spot * smoothstep(0.002,0.036,contrast+redness) * edge_protect;
+            lin=mix(lin,coarse+micro*smooth_ctl.y*0.65,skin*blemish*0.78);
+            // Dodge and burn only on small scale deviations, never globally flatten facial relief.
+            let db=clamp((coarse_y-fine_y)/(fine_y+0.05),-0.34,0.38)*smooth_ctl.w*edge_protect*0.48;
+            let shadow=1.0-smoothstep(0.05,0.70,coarse_y);
+            let spec=smoothstep(0.67,0.97,local.x)*(1.0-smoothstep(0.018,0.09,length(lab.yz)));
+            let lift=0.72*fill*shadow+color_ctl.w*0.55+feature.b*eye_ctl.x*0.44+P.skin_shift.x;
+            lin*=exp2(skin*(lift+db-0.85*spec*color_ctl.x));
+            var corrected=lin_to_oklab(max(lin,vec3<f32>(0.0)));
+            let uv_delta=clamp(median-lab.yz,vec2<f32>(-0.055),vec2<f32>(0.055));
+            let balance=uv_delta*color_ctl.y*0.54+P.skin_shift.yz;
+            corrected.y+=skin*(balance.x-color_ctl.z*min(0.065,redness*0.57+max(0.0,lab.y-0.04)*0.12));
+            corrected.z+=skin*balance.y;
+            lin=oklab_to_lin(corrected);
+        }
     }
+    if P.spatial.y>0.0 {
+        let gain=P.spatial.y*edge_protect*smoothstep(0.001,0.018,abs(base_y-wide_y))*(1.0-0.72*skin);
+        lin+=vec3<f32>(gain*clamp(0.8*(base_y-fine_y)+0.48*(fine_y-wide_y),-0.06,0.06));
+    }
+    lin=max(lin,vec3<f32>(0.0));
 
     // 3. Multi-Scale Local-Contrast-Preserving Highlights / Shadows / Whites / Blacks
     let y_lin = max(luma709(lin), 1e-5);
@@ -1143,11 +1251,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
     c = apply_contrast_srgb(c, P.tone0.y);
     let clarity_env = 1.0 - 0.5 * abs(2.0 * y_now - 1.0);
-    // Subtle Eye Catchlight (high-contrast non-skin micro-edges inside subject, protecting smooth skin pores!)
-    let non_skin_eye = smoothstep(0.25, 0.70, sem_sample.g)
-        * (1.0 - smoothstep(0.28, 0.62, sem_sample.b))
-        * smoothstep(0.012, 0.045, abs(lum_detail_fine));
-    let eye_boost = select(0.0, lum_detail_fine * P.fx1.z * 0.55 * non_skin_eye, P.fx1.z > 0.005);
+    let iris=feature.r*(1.0-smoothstep(0.45,0.85,y_now));
+    let eye_boost = iris*eye_ctl.y*(lum_detail_fine*0.90+0.045*smoothstep(0.08,0.48,y_now));
     let lum_boost = lum_detail_fine * (P.tone1.z * 0.55 + P.tone3.y * 0.75)
                   + lum_detail_mid * (P.tone1.w * 0.62 * clarity_env)
                   + eye_boost;
@@ -1164,19 +1269,17 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     c.b = textureSampleLevel(curve_tex, src_sampler, vec2<f32>(cr_u2.b, 0.875), 0.0).r;
 
     // 7. Perceptual OKLab Global Saturation & Skin-Safe Vibrance (zero hue drift!)
-    if (abs(P.tone2.w) > 0.001 || abs(P.tone3.x) > 0.001 || P.fx1.w > 0.005) {
+    if (abs(P.tone2.w) > 0.001 || abs(P.tone3.x) > 0.001 || eye_ctl.w*feature.g+eye_ctl.z*feature.r > 0.005) {
         var lab = lin_to_oklab(srgb_to_lin(c));
         let chroma = length(lab.yz);
         let skin_guard = 1.0 - 0.42 * smoothstep(0.12, 0.65, sem_sample.b);
         let vib_w = (1.0 - clamp(chroma * 4.5, 0.0, 1.0)) * skin_guard;
         var ch_scale = max(0.0, 1.0 + P.tone2.w + P.tone3.x * 0.85 * vib_w);
-        // Subtle natural teeth/sclera yellow neutralization (gated to subject so background clouds/walls stay untouched!)
-        if (P.fx1.w > 0.005 && sem_sample.g > 0.25 && lab.x > 0.62 && lab.z > 0.015 && lab.z < 0.09 && abs(lab.y) < 0.045) {
-            let subj_gate = smoothstep(0.25, 0.65, sem_sample.g);
-            let tw = P.fx1.w * subj_gate * smoothstep(0.62, 0.82, lab.x) * (1.0 - smoothstep(0.05, 0.10, chroma));
-            lab.z *= max(0.25, 1.0 - tw * 0.65);
-            lab.x = min(0.99, lab.x + tw * 0.045);
-        }
+        let neutral=eye_ctl.z*feature.r+eye_ctl.w*feature.g;
+        let clean=neutral*smoothstep(0.46,0.78,lab.x)*(1.0-smoothstep(0.035,0.105,chroma));
+        lab.z-=max(0.0,lab.z)*clean*0.73;
+        lab.y*=1.0-0.42*clean;
+        lab.x+=0.053*clean*(1.0-smoothstep(0.91,1.0,lab.x));
         lab.y *= ch_scale;
         lab.z *= ch_scale;
         c = lin_to_srgb(clamp(oklab_to_lin(lab), vec3<f32>(0.0), vec3<f32>(1.0)));
@@ -1509,7 +1612,7 @@ impl GpuPhotoResources {
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
                         multisampled: false,
                     },
                     count: None,
@@ -1884,7 +1987,7 @@ impl GpuPhotoResources {
             size: wgpu::Extent3d {
                 width: vm.width,
                 height: vm.height,
-                depth_or_array_layers: 1,
+                depth_or_array_layers: 3,
             },
             mip_level_count: 1,
             sample_count: 1,
@@ -1893,14 +1996,16 @@ impl GpuPhotoResources {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
+        for (layer,data) in [&vm.rgba,&vm.features,&vm.tone].into_iter().enumerate(){
+        if data.is_empty(){ continue; }
         self.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &tex,
                 mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
+                origin: wgpu::Origin3d{x:0, y:0, z:layer as u32},
                 aspect: wgpu::TextureAspect::All,
             },
-            &vm.rgba,
+            data,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(vm.width * 4),
@@ -1912,6 +2017,7 @@ impl GpuPhotoResources {
                 depth_or_array_layers: 1,
             },
         );
+        }
         let view = tex.create_view(&Default::default());
         (tex, view)
     }
@@ -2380,12 +2486,13 @@ impl GpuPhotoResources {
         } else {
             img
         };
+        let maps=onnx_pack.map(|p|p.for_edit(recipe,false));
         let (_src_tex, src_view, _btex, blur_view, _stex, sem_view, _vm) = self.upload_temp_src_ex(
             effective_img,
             recipe.geometry.turn,
             recipe.geometry.flip_h,
             recipe.geometry.flip_v,
-            onnx_pack,
+            maps.as_ref(),
         );
         self.render_from_uploaded_u8(
             &src_view,
@@ -2495,12 +2602,13 @@ impl GpuPhotoResources {
         } else {
             img
         };
+        let maps=onnx_pack.map(|p|p.for_edit(recipe,false));
         let (_src_tex, src_view, _btex, blur_view, _stex, sem_view, _vm) = self.upload_temp_src_ex(
             effective_img,
             recipe.geometry.turn,
             recipe.geometry.flip_h,
             recipe.geometry.flip_v,
-            onnx_pack,
+            maps.as_ref(),
         );
         let brush_tex = Self::create_brush_tex(&self.device);
         self.upload_brush_masks_to(&brush_tex, recipe);
@@ -2779,7 +2887,7 @@ impl GpuPhotoResources {
 }
 
 struct CachedOffscreenSrc {
-    key: (i64, u32, u32, u8, bool, bool, usize),
+    key: (i64, u32, u32, u8, bool, bool, usize, Option<crate::stack::Plan>,u8),
     _src_tex: wgpu::Texture,
     src_view: wgpu::TextureView,
     _blur_tex: wgpu::Texture,
@@ -2858,6 +2966,7 @@ impl HeadlessGpu {
         show_uncropped: bool,
         onnx_pack: Option<&OnnxPackStatus>,
     ) -> Result<(Vec<u8>, VisionMaps)> {
+        let maps=onnx_pack.map(|p|p.for_edit(recipe,true));
         let key = (
             photo_id,
             img.width,
@@ -2866,6 +2975,8 @@ impl HeadlessGpu {
             recipe.geometry.flip_h,
             recipe.geometry.flip_v,
             recipe.inpaint_strokes.len(),
+            recipe.stack.clone(),
+            maps.as_ref().map_or(0,OnnxPackStatus::map_bits),
         );
         let hit = self.cached.as_ref().is_some_and(|c| c.key == key);
         if !hit {
@@ -2881,7 +2992,7 @@ impl HeadlessGpu {
                 recipe.geometry.turn,
                 recipe.geometry.flip_h,
                 recipe.geometry.flip_v,
-                onnx_pack,
+                maps.as_ref(),
             );
             self.cached = Some(CachedOffscreenSrc {
                 key,

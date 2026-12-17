@@ -1,12 +1,16 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(test)]
+mod evidence;
 mod catalog;
 mod gpu;
 mod harness;
 mod image_io;
 mod llm;
+mod models;
 mod recipe;
 mod security;
+mod stack;
 mod ui;
 mod vision;
 
@@ -98,6 +102,7 @@ fn apply_darkroom_theme(ctx: &egui::Context) {
     style.spacing.item_spacing = egui::vec2(8.0, 6.0);
     style.spacing.button_padding = egui::vec2(9.0, 5.0);
     style.spacing.combo_height = 240.0;
+    style.interaction.resize_grab_radius_side = 7.0;
     style.spacing.scroll.bar_width = 5.0;
     style.spacing.scroll.floating = true;
 
@@ -213,6 +218,7 @@ fn main() -> eframe::Result<()> {
             }
         }),
     );
+    vision::shutdown_models();
     if let Err(ref e) = res {
         show_fatal_error(&format!("应用运行异常：{e}"));
     }

@@ -1,12 +1,13 @@
 use crate::image_io::{encode_jpeg_base64, DecodedImage};
-use crate::security::{scrub_secret, validate_provider_url, SafeDnsResolver};
+use crate::security::{is_loopback_url, scrub_secret, validate_provider_url, SafeDnsResolver};
 use anyhow::{bail, Context, Result};
 use futures_util::StreamExt;
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::cell::OnceCell;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
@@ -192,6 +193,7 @@ pub struct TurnOutput {
     pub text: String,
     pub tool_calls: Vec<ToolCall>,
     pub tokens: u64,
+    pub cached_tokens: u64,
     pub streamed: bool,
     pub finish_reason: FinishReason,
 }
@@ -199,22 +201,30 @@ pub struct TurnOutput {
 const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(75);
 const CONNECT_SEND_TIMEOUT: Duration = Duration::from_secs(90);
 
-/// Shared pooled HTTP client with DNS-level SSRF protection and no redirect following.
-/// Uses per-chunk idle timeout instead of a hard total timeout so long reasoning/streaming turns survive cleanly.
-fn shared_client() -> Result<&'static reqwest::Client> {
-    static CLIENT: OnceLock<std::result::Result<reqwest::Client, String>> = OnceLock::new();
-    let res = CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
+/// Each probe, model listing or AI task owns a worker thread and Tokio runtime.
+/// Reuse connections within that task and pick up new proxy settings on the next one.
+fn shared_client(base: &str) -> Result<reqwest::Client> {
+    thread_local! {
+        static LOCAL: OnceCell<reqwest::Client> = const { OnceCell::new() };
+        static REMOTE: OnceCell<reqwest::Client> = const { OnceCell::new() };
+    }
+    let local = is_loopback_url(base);
+    let pool = if local { &LOCAL } else { &REMOTE };
+    pool.with(|slot| {
+        if let Some(client) = slot.get() {
+            return Ok(client.clone());
+        }
+        let mut builder = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(15))
             .redirect(reqwest::redirect::Policy::none())
-            .dns_resolver(Arc::new(SafeDnsResolver))
-            .build()
-            .map_err(|e| e.to_string())
-    });
-    match res {
-        Ok(c) => Ok(c),
-        Err(e) => bail!("无法初始化 HTTP 客户端: {e}"),
-    }
+            .dns_resolver(Arc::new(SafeDnsResolver));
+        // Never forward local models, prompts or keys to an external proxy.
+        if local {
+            builder = builder.no_proxy();
+        }
+        let client = builder.build().context("无法初始化 HTTP 客户端")?;
+        Ok(slot.get_or_init(|| client).clone())
+    })
 }
 
 pub fn endpoint_for(base: &str, protocol: Protocol, suffix: &str) -> Result<String> {
@@ -302,7 +312,11 @@ async fn send_cancellable(
     tokio::select! {
         res = tokio::time::timeout(CONNECT_SEND_TIMEOUT, req.send()) => {
             match res {
-                Ok(inner) => inner.map_err(|e| anyhow::anyhow!("{ctx_msg}: {}", scrub_secret(&e.to_string(), api_key))),
+                Ok(inner) => inner.map_err(|e| {
+                    let cause = anyhow::Error::new(e.without_url());
+                    let detail = scrub_secret(&format!("{cause:#}"), api_key);
+                    anyhow::anyhow!("{ctx_msg}: {detail}")
+                }),
                 Err(_) => bail!("{ctx_msg}: 等待模型首包超时（{}s）", CONNECT_SEND_TIMEOUT.as_secs()),
             }
         }
@@ -388,7 +402,7 @@ where
 }
 
 pub async fn list_models(cfg: &ProviderConfig, api_key: &str) -> Result<Vec<String>> {
-    let client = shared_client()?;
+    let client = shared_client(&cfg.url)?;
     let stop = Arc::new(AtomicBool::new(false));
     let url = endpoint_for(&cfg.url, cfg.protocol, "/models")?;
     let mut req = client.get(&url);
@@ -481,9 +495,12 @@ pub async fn probe_connection(cfg: &ProviderConfig, api_key: &str) -> Result<Str
         |_| {},
     )
     .await?;
+    if out.text.trim().is_empty() && out.tool_calls.is_empty() {
+        bail!("接口已连接，但未收到模型回复或工具调用，请检查模型 ID 和接口协议");
+    }
     let stream_tag = if out.streamed { "流式✓" } else { "非流式" };
     Ok(format!(
-        "多模态连接成功 · {} ({} · {} · 看图/工具✓) · 响应: {}",
+        "多模态连接成功 · {} ({} · {}) · 响应: {}",
         cfg.model,
         cfg.protocol.id(),
         stream_tag,
@@ -583,6 +600,7 @@ where
                     || msg.contains("(503")
                     || msg.contains("(504");
                 let retryable_net = !emitted_any
+                    && !msg.contains("SSRF 防护拦截")
                     && (msg.contains("首包超时")
                         || msg.contains("connection reset")
                         || msg.contains("timed out")
@@ -605,6 +623,30 @@ where
     }
 }
 
+// Values are cumulative per request. Missing provider metadata must never imply a hit.
+fn cache_read_tokens(response: &Value) -> u64 {
+    [
+        "/usage/input_tokens_details/cached_tokens",
+        "/usage/prompt_tokens_details/cached_tokens",
+        "/usage/cache_read_input_tokens",
+        "/message/usage/cache_read_input_tokens",
+        "/usageMetadata/cachedContentTokenCount",
+    ].into_iter().find_map(|p|response.pointer(p).and_then(Value::as_u64)).unwrap_or(0)
+}
+
+// The key groups requests by reusable prefix only. Never include filenames, chat or secrets.
+// Compatible gateways may reject optional OpenAI fields, so keep their payload unchanged.
+fn openai_cache_prefix(body: &mut Value, url: &str, system: &str) {
+    if !url.starts_with("https://api.openai.com/") {
+        return;
+    }
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    digest.update(system.as_bytes());
+    digest.update(body["tools"].to_string().as_bytes());
+    body["prompt_cache_key"] = json!(format!("portraitlab-{}", hex::encode(&digest.finalize()[..12])));
+}
+
 async fn call_openai_completions(
     cfg: &ProviderConfig,
     api_key: &str,
@@ -614,7 +656,7 @@ async fn call_openai_completions(
     stop_flag: &Arc<AtomicBool>,
     on_delta: &mut dyn FnMut(&str),
 ) -> Result<TurnOutput> {
-    let client = shared_client()?;
+    let client = shared_client(&cfg.url)?;
     let url = endpoint_for(&cfg.url, Protocol::OpenAiCompletions, "/chat/completions")?;
     let mut api_msgs = vec![json!({"role": "system", "content": system_prompt})];
     let mut pending_imgs: Vec<(String, String)> = Vec::new();
@@ -741,6 +783,7 @@ async fn call_openai_completions(
             .collect::<Vec<_>>());
     }
 
+    openai_cache_prefix(&mut body, &url, system_prompt);
     let mut req = client.post(&url).json(&body);
     if !api_key.is_empty() {
         req = req.bearer_auth(api_key);
@@ -845,6 +888,7 @@ async fn call_openai_completions(
             text,
             tool_calls: calls,
             tokens,
+            cached_tokens: cache_read_tokens(&v),
             streamed: false,
             finish_reason,
         });
@@ -853,6 +897,7 @@ async fn call_openai_completions(
     let mut text = String::new();
     let mut tc_acc: Vec<(String, String, String)> = Vec::new();
     let mut tokens = 0u64;
+    let mut cached_tokens = 0u64;
     let mut finish_reason = FinishReason::Stop;
 
     read_sse_lines(resp, stop_flag, api_key, |line| {
@@ -866,6 +911,7 @@ async fn call_openai_completions(
         let Ok(v) = serde_json::from_str::<Value>(data) else {
             return Ok(());
         };
+        cached_tokens = cached_tokens.max(cache_read_tokens(&v));
         if let Some(t) = v.pointer("/usage/total_tokens").and_then(|u| u.as_u64()) {
             tokens = t;
         }
@@ -931,6 +977,7 @@ async fn call_openai_completions(
         text,
         tool_calls,
         tokens,
+        cached_tokens,
         streamed: true,
         finish_reason,
     })
@@ -945,7 +992,7 @@ async fn call_openai_responses(
     stop_flag: &Arc<AtomicBool>,
     on_delta: &mut dyn FnMut(&str),
 ) -> Result<TurnOutput> {
-    let client = shared_client()?;
+    let client = shared_client(&cfg.url)?;
     let url = endpoint_for(&cfg.url, Protocol::OpenAiResponses, "/responses")?;
     let mut input = Vec::new();
     let mut pending_imgs: Vec<String> = Vec::new();
@@ -1023,6 +1070,7 @@ async fn call_openai_responses(
             }))
             .collect::<Vec<_>>());
     }
+    openai_cache_prefix(&mut body, &url, system_prompt);
     let mut req = client.post(&url).json(&body);
     if !api_key.is_empty() {
         req = req.bearer_auth(api_key);
@@ -1122,6 +1170,7 @@ fn parse_responses_json(v: &Value, on_delta: &mut dyn FnMut(&str)) -> TurnOutput
         text,
         tool_calls,
         tokens,
+        cached_tokens: cache_read_tokens(v),
         streamed: false,
         finish_reason,
     }
@@ -1133,6 +1182,7 @@ struct ResponsesSseAcc {
     tool_calls: Vec<ToolCall>,
     pending_calls: std::collections::HashMap<String, (String, String, String)>,
     tokens: u64,
+    cached_tokens: u64,
     finish_reason: Option<FinishReason>,
 }
 
@@ -1259,6 +1309,7 @@ impl ResponsesSseAcc {
                         self.tokens = t;
                     }
                     let parsed = parse_responses_json(resp_obj, &mut |_| {});
+                    self.cached_tokens = self.cached_tokens.max(parsed.cached_tokens);
                     if self.finish_reason.is_none() {
                         self.finish_reason = Some(parsed.finish_reason);
                     }
@@ -1311,6 +1362,7 @@ impl ResponsesSseAcc {
             text: self.text,
             tool_calls: self.tool_calls,
             tokens: self.tokens,
+            cached_tokens: self.cached_tokens,
             streamed: true,
             finish_reason,
         }
@@ -1401,7 +1453,7 @@ async fn call_anthropic(
     stop_flag: &Arc<AtomicBool>,
     on_delta: &mut dyn FnMut(&str),
 ) -> Result<TurnOutput> {
-    let client = shared_client()?;
+    let client = shared_client(&cfg.url)?;
     let url = endpoint_for(&cfg.url, Protocol::AnthropicMessages, "/messages")?;
     let api_msgs = build_anthropic_messages(messages);
 
@@ -1513,6 +1565,7 @@ async fn call_anthropic(
             text,
             tool_calls,
             tokens,
+            cached_tokens: cache_read_tokens(&v),
             streamed: false,
             finish_reason,
         });
@@ -1524,6 +1577,7 @@ async fn call_anthropic(
         std::collections::HashMap::new();
     let mut tool_calls = Vec::new();
     let mut input_tokens = 0u64;
+    let mut cached_tokens = 0u64;
     let mut output_tokens = 0u64;
     let mut finish_reason = FinishReason::Stop;
 
@@ -1540,6 +1594,7 @@ async fn call_anthropic(
         };
         match v.get("type").and_then(|s| s.as_str()).unwrap_or("") {
             "message_start" => {
+                cached_tokens = cached_tokens.max(cache_read_tokens(&v));
                 if let Some(t) = v
                     .pointer("/message/usage/input_tokens")
                     .and_then(|u| u.as_u64())
@@ -1548,6 +1603,7 @@ async fn call_anthropic(
                 }
             }
             "message_delta" => {
+                cached_tokens = cached_tokens.max(cache_read_tokens(&v));
                 if let Some(t) = v.pointer("/usage/output_tokens").and_then(|u| u.as_u64()) {
                     output_tokens = t;
                 }
@@ -1647,6 +1703,7 @@ async fn call_anthropic(
         text,
         tool_calls,
         tokens: input_tokens + output_tokens,
+        cached_tokens,
         streamed: true,
         finish_reason,
     })
@@ -1786,7 +1843,7 @@ async fn call_gemini(
     stop_flag: &Arc<AtomicBool>,
     on_delta: &mut dyn FnMut(&str),
 ) -> Result<TurnOutput> {
-    let client = shared_client()?;
+    let client = shared_client(&cfg.url)?;
     let enc_model = encode_model_segment(&cfg.model)?;
     // Use SSE streaming endpoint + x-goog-api-key header (NEVER put API key in URL query string!)
     let url = format!(
@@ -1839,6 +1896,7 @@ async fn call_gemini(
     let mut text = String::new();
     let mut tool_calls = Vec::new();
     let mut tokens = 0u64;
+    let mut cached_tokens = 0u64;
     let mut call_seq = 0usize;
     let mut finish_reason = FinishReason::Stop;
 
@@ -1846,6 +1904,7 @@ async fn call_gemini(
         if v.get("error").is_some() {
             bail!("Gemini 流错误: {}", extract_error(v));
         }
+        cached_tokens = cached_tokens.max(cache_read_tokens(v));
         if let Some(t) = v
             .pointer("/usageMetadata/totalTokenCount")
             .and_then(|u| u.as_u64())
@@ -1923,6 +1982,7 @@ async fn call_gemini(
             text,
             tool_calls,
             tokens,
+            cached_tokens,
             streamed: false,
             finish_reason,
         });
@@ -1950,6 +2010,7 @@ async fn call_gemini(
         text,
         tool_calls,
         tokens,
+        cached_tokens,
         streamed: true,
         finish_reason,
     })
@@ -1958,6 +2019,72 @@ async fn call_gemini(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn local_models_bypass_proxy_and_remote_https_uses_connect() {
+        // Isolate proxy variables from other tests and from the desktop's real proxy.
+        const CHILD: &str = "PORTRAITLAB_PROXY_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = format!("http://{}", proxy.local_addr().unwrap());
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "llm::tests::local_models_bypass_proxy_and_remote_https_uses_connect"])
+                .env(CHILD, "1")
+                .env("HTTP_PROXY", &address)
+                .env("HTTPS_PROXY", &address)
+                .env("NO_PROXY", "unused.invalid")
+                .spawn()
+                .unwrap();
+            use tokio::io::AsyncBufReadExt;
+            proxy.set_nonblocking(true).unwrap();
+            let proxy = tokio::net::TcpListener::from_std(proxy).unwrap();
+            let line = tokio::time::timeout(Duration::from_secs(8), async {
+                let (stream, _) = proxy.accept().await.unwrap();
+                let mut lines = tokio::io::BufReader::new(stream).lines();
+                lines.next_line().await.unwrap().unwrap()
+            }).await.expect("missing proxy CONNECT");
+            assert_eq!(line, "CONNECT model.invalid:443 HTTP/1.1");
+            assert!(child.wait().unwrap().success());
+            return;
+        }
+        let remote = "https://model.invalid";
+        // The parent closes the tunnel after reading CONNECT.
+        assert!(shared_client(remote).unwrap().get(remote).send().await.is_err());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1/models", listener.local_addr().unwrap());
+        let request = shared_client(&url).unwrap().get(&url).send();
+        let receive = async { drop(listener.accept().await.unwrap()); };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let _ = tokio::join!(request, receive);
+        }).await.expect("local request must reach the loopback listener");
+    }
+
+    #[test]
+    fn counts_cache_reads_but_never_writes_or_total_prompt_tokens() {
+        for v in [
+            json!({"usage":{"input_tokens_details":{"cached_tokens":101}}}),
+            json!({"usage":{"prompt_tokens_details":{"cached_tokens":101}}}),
+            json!({"usage":{"cache_read_input_tokens":101}}),
+            json!({"message":{"usage":{"cache_read_input_tokens":101}}}),
+            json!({"usageMetadata":{"cachedContentTokenCount":101}}),
+        ] { assert_eq!(cache_read_tokens(&v),101); }
+        assert_eq!(cache_read_tokens(&json!({"usage":{"input_tokens":500,"cache_creation_input_tokens":499}})),0);
+    }
+
+    #[test]
+    fn prefix_cache_is_stable_and_compatible_with_other_providers() {
+        let mut a = json!({"tools":[{"name":"adjust"}],"input":"photo A"});
+        let mut b = json!({"tools":[{"name":"adjust"}],"input":"photo B"});
+        let mut custom = a.clone();
+        openai_cache_prefix(&mut a, "https://api.openai.com/v1/responses","style");
+        openai_cache_prefix(&mut b, "https://api.openai.com/v1/chat/completions","style");
+        assert!(a["prompt_cache_key"].is_string());
+        assert_eq!(a["prompt_cache_key"],b["prompt_cache_key"]);
+        openai_cache_prefix(&mut b, "https://api.openai.com/v1/responses","other");
+        assert_ne!(a["prompt_cache_key"],b["prompt_cache_key"]);
+        openai_cache_prefix(&mut custom, "https://example.com/v1/responses","style");
+        assert!(custom.get("prompt_cache_key").is_none());
+    }
 
     #[test]
     fn endpoint_builds_all_four_protocols() {

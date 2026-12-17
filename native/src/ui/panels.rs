@@ -34,7 +34,7 @@ pub fn show_develop(app: &mut PortraitApp, ctx: &egui::Context, frame: &eframe::
                     .inner_margin(Margin::symmetric(14, 8)),
             )
             .show(ctx, |ui| {
-                let visible: Vec<_> = app.visible_photos().into_iter().cloned().collect();
+                let visible = app.visible_photos();
                 let mut open_req = None;
                 let mut ctx_act: Option<(i64, &'static str)> = None;
                 let scope_title: String = if !app.folder_filter.is_empty() {
@@ -52,8 +52,16 @@ pub fn show_develop(app: &mut PortraitApp, ctx: &egui::Context, frame: &eframe::
                 };
 
                 ui.horizontal_centered(|ui| {
+                    let current = app.active_id.and_then(|id|visible.iter().position(|p|p.id==id));
+                    // Keep the edited frame reachable after a rating or flag
+                    // removes it from an active filter. Do not change the filter.
+                    let pinned = app.active_id.filter(|_|current.is_none()).and_then(|id|
+                        app.photos.iter().find(|p|p.id==id).cloned());
+                    let extra=usize::from(pinned.is_some());
+                    let count=visible.len()+extra;
+                    let current=current.or_else(||pinned.as_ref().map(|_|0));
                     ui.vertical(|ui| {
-                        ui.add_space(10.0);
+                        ui.set_width(99.);
                         let st = truncate_to_width(
                             ui.painter(),
                             &scope_title,
@@ -61,24 +69,39 @@ pub fn show_develop(app: &mut PortraitApp, ctx: &egui::Context, frame: &eframe::
                             86.0,
                         );
                         ui.label(egui::RichText::new(st).font(bold_font(FONT_SM)).color(INK));
-                        let idx_cur = app
-                            .active_id
-                            .and_then(|id| visible.iter().position(|p| p.id == id))
-                            .map(|i| i + 1)
-                            .unwrap_or(0);
-                        ui.label(
-                            egui::RichText::new(format!("{idx_cur} / {}", visible.len()))
-                                .font(FontId::monospace(FONT_XS))
-                                .color(MUTED),
-                        );
+                        if let Some(i)=current {
+                            ui.label(egui::RichText::new(if extra==1{"筛选外 · 当前".to_owned()}else{format!("{} / {}",i+1,count)}).font(FontId::monospace(FONT_XS)).color(MUTED));
+                            if ui.small_button("定位当前").on_hover_text("将正在修图的照片移回胶片栏中央").clicked(){
+                                app.develop.locate=true;
+                            }
+                        }else{
+                            ui.small("未选择照片");
+                        }
                     });
-                    ui.add_space(10.0);
-
-                    egui::ScrollArea::horizontal().show(ui, |ui| {
+                    const STRIDE:f32=97.;
+                    let mut strip=egui::ScrollArea::horizontal().id_salt("develop_thumbnails");
+                    if std::mem::take(&mut app.develop.locate) {
+                        if let Some(i)=current {
+                            let offset=super::develop::center_offset(i,count,ui.available_width(),STRIDE);
+                            let id=ui.make_persistent_id("develop_thumbnails");
+                            egui::scroll_area::State::default().store(ui.ctx(),id);
+                            strip=strip.horizontal_scroll_offset(offset);
+                        }
+                    }
+                    strip.show_viewport(ui, |ui, viewport| {
+                        let first = ((viewport.left() / STRIDE).floor() as usize).min(count);
+                        let end = ((viewport.right() / STRIDE).ceil() as usize).min(count);
+                        ui.set_min_width(count as f32 * STRIDE);
                         ui.horizontal_centered(|ui| {
                             ui.spacing_mut().item_spacing.x = 7.0;
+                            ui.add_space(first as f32 * STRIDE);
                             let has_clip = app.clipboard_recipe.is_some();
-                            for p in &visible {
+                            for slot in first..end {
+                                let p=match (&pinned,slot) {
+                                    (Some(row),0)=>row,
+                                    _=>&visible[slot-extra],
+                                };
+                                let origin = ui.cursor().left();
                                 let is_act = app.active_id == Some(p.id);
                                 let stroke = if is_act {
                                     Stroke::new(1.8, ACCENT)
@@ -99,9 +122,10 @@ pub fn show_develop(app: &mut PortraitApp, ctx: &egui::Context, frame: &eframe::
                                             CornerRadius::same(2),
                                             BG_STAGE,
                                         );
-                                        let tex_opt = app.get_or_queue_thumb_for(p).cloned();
-                                        if let Some(tex) = tex_opt {
-                                            draw_contained_thumb(ui, box_rect, &tex, 2);
+                                        if ui.is_rect_visible(box_rect) {
+                                            if let Some(tex) = app.get_or_queue_thumb_for(p) {
+                                                draw_contained_thumb(ui, box_rect, tex, 2);
+                                            }
                                         }
                                         if p.rev > 0 {
                                             ui.painter().circle_filled(
@@ -144,6 +168,9 @@ pub fn show_develop(app: &mut PortraitApp, ctx: &egui::Context, frame: &eframe::
                                 if resp.clicked() {
                                     open_req = Some(p.id);
                                 }
+                                if slot + 1 < end {
+                                    ui.add_space((origin + STRIDE - ui.cursor().left()).max(0.0));
+                                }
                             }
                         });
                     });
@@ -172,12 +199,12 @@ pub fn show_develop(app: &mut PortraitApp, ctx: &egui::Context, frame: &eframe::
             });
     }
 
-    // 2. Collapsible & Resizable Right Inspector Panel (320..440px, default 348px)
+    // Reserve enough space to interact with the canvas while resizing the inspector.
     if app.show_inspector {
         egui::SidePanel::right("inspector")
             .resizable(true)
             .default_width(348.0)
-            .width_range(316.0..=440.0)
+            .width_range(268.0..=(ctx.available_rect().width() - 160.0).max(268.0))
             .frame(
                 egui::Frame::NONE
                     .fill(BG_PANEL)
@@ -268,7 +295,7 @@ pub fn show_develop(app: &mut PortraitApp, ctx: &egui::Context, frame: &eframe::
                             if icon_button(
                                 ui,
                                 Icon::Crop,
-                                "裁切与拉直 (R)",
+                                "裁切、旋转与拉直 (R)",
                                 app.canvas_tool == CanvasTool::Crop,
                                 has_img,
                             )
@@ -374,8 +401,15 @@ pub fn show_develop(app: &mut PortraitApp, ctx: &egui::Context, frame: &eframe::
 
     // 3. Central Unobstructed DX12 GPU Viewport
     let stage_fill = app.stage_bg_color();
+    // Keep the canvas pan gesture out of the panel's resize hit area. The canvas
+    // is rendered last and would otherwise take pointer presses on the shared edge.
+    let grab = if app.show_inspector {
+        ctx.style().interaction.resize_grab_radius_side.ceil() as i8
+    } else {
+        0
+    };
     egui::CentralPanel::default()
-        .frame(egui::Frame::NONE.fill(stage_fill).inner_margin(Margin::same(0)))
+        .frame(egui::Frame::NONE.fill(stage_fill).inner_margin(Margin { right: grab, ..Default::default() }))
         .show(ctx, |ui| {
             show_viewport(app, ctx, frame, ui);
         });
@@ -401,7 +435,9 @@ fn show_viewport(
     let show_before = app.show_original || app.hold_original;
 
     if let Some(decoded) = app.active_decoded.clone() {
-        let (rot_w, rot_h) = if app.draft.geometry.turn % 2 == 1 {
+        let preview_turn=if in_crop {0}else{app.develop.view_turn};
+        let rotation=if in_crop {app.develop.crop_turn}else{0};
+        let (rot_w, rot_h) = if (app.draft.geometry.turn+rotation) % 2 == 1 {
             (decoded.height, decoded.width)
         } else {
             (decoded.width, decoded.height)
@@ -411,13 +447,13 @@ fn show_viewport(
         } else {
             effective_dimensions(decoded.width, decoded.height, &app.draft.geometry)
         };
-        let (orig_eff_w, _) =
-            effective_dimensions(decoded.orig_width, decoded.orig_height, &app.draft.geometry);
+        let original_dims=effective_dimensions(decoded.orig_width,decoded.orig_height,&app.draft.geometry);
+        let ((eff_w,eff_h),orig_eff_w)=if preview_turn%2==1 {((eff_h,eff_w),original_dims.1)}else{((eff_w,eff_h),original_dims.0)};
         let img_aspect = (eff_w as f32 / eff_h.max(1) as f32).max(0.05);
 
         let pad_x = 38.0;
         let pad_top = 18.0;
-        let pad_bot = if app.canvas_tool != CanvasTool::Pan { 56.0 } else { 18.0 };
+        let pad_bot = if in_crop && stage_rect.width()<800. {92.} else if app.canvas_tool != CanvasTool::Pan { 56.0 } else { 18.0 };
 
         // Optional Reference Split View
         let active_stage_rect = if app.ref_split_view && app.reference_thumb.is_some() {
@@ -534,9 +570,10 @@ fn show_viewport(
         let pos_to_view_uv = |pos: Pos2| -> [f32; 2] {
             let sx = ((pos.x - draw_rect.left()) / draw_rect.width().max(1.0)).clamp(0.0, 1.0);
             let sy = ((pos.y - draw_rect.top()) / draw_rect.height().max(1.0)).clamp(0.0, 1.0);
-            [view_rect[0] + sx * view_rect[2], view_rect[1] + sy * view_rect[3]]
+            super::develop::rotate_point([view_rect[0] + sx * view_rect[2], view_rect[1] + sy * view_rect[3]],4-preview_turn)
         };
         let view_uv_to_pos = |vuv: [f32; 2]| -> Pos2 {
+            let vuv=super::develop::rotate_point(vuv,preview_turn);
             let sx = (vuv[0] - view_rect[0]) / view_rect[2].max(1e-4);
             let sy = (vuv[1] - view_rect[1]) / view_rect[3].max(1e-4);
             Pos2::new(
@@ -835,10 +872,7 @@ fn show_viewport(
                                     } else if da < -180.0 {
                                         da += 360.0;
                                     }
-                                    app.draft.geometry.rotate =
-                                        (app.draft.geometry.rotate + da).clamp(-45.0, 45.0);
-                                    app.draft_dirty = true;
-                                    app.hist_dirty = true;
+                                    app.develop.crop_angle=(app.develop.crop_angle+da).clamp(-45.,45.);
                                 }
                             }
                         } else {
@@ -921,9 +955,6 @@ fn show_viewport(
                     }
                 }
                 if stage_resp.drag_stopped() {
-                    if app.crop_drag == Some(CropDrag::Rotate) {
-                        app.commit_draft_if_dirty_with_frame("画布水平拉直", Some(frame));
-                    }
                     app.crop_drag = None;
                 }
             }
@@ -1265,8 +1296,13 @@ fn show_viewport(
                 }
             })
             .unwrap_or(&app.draft);
-        let params = GpuParams::from_recipe(
-            render_recipe,
+        let mut render_recipe=render_recipe.clone();
+        if in_crop {
+            super::develop::rotate_recipe(&mut render_recipe,rotation);
+            render_recipe.geometry.rotate=app.develop.crop_angle;
+        }
+        let mut params = GpuParams::from_recipe(
+            &render_recipe,
             decoded.width,
             decoded.height,
             show_before,
@@ -1284,10 +1320,11 @@ fn show_viewport(
             false,
         );
 
+        params.flags_ex[2]=preview_turn as f32;
         let cb = egui_wgpu::Callback::new_paint_callback(
             draw_rect,
             ViewportPaintCallback {
-                recipe: render_recipe.clone(),
+                recipe: render_recipe,
                 params,
             },
         );
@@ -1372,7 +1409,7 @@ fn show_viewport(
                     p.line_segment([pt, pt + Vec2::new(sx * l, 0.0)], hst);
                     p.line_segment([pt, pt + Vec2::new(0.0, sy * l)], hst);
                 }
-                if app.draft.geometry.rotate.abs() > 0.05 {
+                if app.develop.crop_angle.abs() > 0.05 {
                     let badge = Rect::from_center_size(
                         Pos2::new(cr.center().x, cr.top() + 18.0),
                         Vec2::new(62.0, 22.0),
@@ -1385,7 +1422,7 @@ fn show_viewport(
                     p.text(
                         badge.center(),
                         egui::Align2::CENTER_CENTER,
-                        format!("{:+.1}°", app.draft.geometry.rotate),
+                        format!("{:+.1}°", app.develop.crop_angle),
                         FontId::monospace(FONT_XS),
                         INK,
                     );
@@ -1445,12 +1482,10 @@ fn show_viewport(
                             }
                             MaskKind::Radial => {
                                 let c = puv_to_pos(layer.center);
-                                let rx = (layer.radius[0] / view_rect[2].max(1e-4)) * draw_rect.width();
-                                let ry = (layer.radius[1] / view_rect[3].max(1e-4)) * draw_rect.height();
                                 let mut pts = Vec::with_capacity(49);
                                 for k in 0..=48 {
                                     let a = (k as f32 / 48.0) * std::f32::consts::TAU;
-                                    pts.push(Pos2::new(c.x + a.cos() * rx, c.y + a.sin() * ry));
+                                    pts.push(puv_to_pos([layer.center[0]+a.cos()*layer.radius[0],layer.center[1]+a.sin()*layer.radius[1]]));
                                 }
                                 p.add(egui::Shape::line(pts, Stroke::new(1.5, ACCENT)));
                                 let hx = puv_to_pos([(layer.center[0] + layer.radius[0]).min(1.0), layer.center[1]]);
@@ -1491,7 +1526,7 @@ fn show_viewport(
         if let Some([rx, ry, rw, rh]) = app.ai_roi {
             let p0 = view_uv_to_pos([rx, ry]);
             let p1 = view_uv_to_pos([rx + rw, ry + rh]);
-            let rr = Rect::from_min_max(p0, p1);
+            let rr = Rect::from_two_pos(p0, p1);
             if app.ai_roi_archived {
                 ui.painter().rect_stroke(
                     rr,
@@ -1510,10 +1545,11 @@ fn show_viewport(
 
         // Bottom-center floating Contextual Tool HUD (ZERO photo top-left obstruction, ZERO overflow!)
         if app.canvas_tool != CanvasTool::Pan {
-            let hud_w = (active_stage_rect.width() - 48.0).clamp(240.0, 680.0);
+            let hud_w = (active_stage_rect.width() - 36.).clamp(220., if in_crop{745.}else{680.});
+            let hud_h=if in_crop && hud_w<690. {70.}else{36.};
             let hud_rect = Rect::from_center_size(
-                Pos2::new(active_stage_rect.center().x, active_stage_rect.bottom() - 26.0),
-                Vec2::new(hud_w, 36.0),
+                Pos2::new(active_stage_rect.center().x, active_stage_rect.bottom() - 8. - hud_h*0.5),
+                Vec2::new(hud_w, hud_h),
             );
             ui.allocate_new_ui(egui::UiBuilder::new().max_rect(hud_rect), |ui| {
                 ui.centered_and_justified(|ui| {
@@ -1527,6 +1563,8 @@ fn show_viewport(
                                 ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
                                 match app.canvas_tool {
                                     CanvasTool::Crop => {
+                                        if !crop_locked && ghost_button(ui, Some(Icon::Undo),"左转 90°",false).clicked(){app.rotate_crop(3);}
+                                        if !crop_locked && ghost_button(ui, Some(Icon::Redo),"右转 90°",false).clicked(){app.rotate_crop(1);}
                                         for (lbl, ar) in [
                                             ("自由", None),
                                             ("16:9", Some(16.0 / 9.0)),
@@ -1544,10 +1582,11 @@ fn show_viewport(
                                         if ghost_button(ui, None, "重置", false).clicked() {
                                             app.crop_draft = [0.0, 0.0, 1.0, 1.0];
                                             app.crop_aspect = None;
-                                            app.draft.geometry.rotate = 0.0;
+                                            app.develop.crop_angle=0.;
+                                            app.develop.crop_turn=0;
                                         }
                                         if primary_button(ui, Some(Icon::Check), "应用", true).clicked() {
-                                            app.apply_crop_draft(ctx);
+                                            app.apply_crop_draft(ctx,frame);
                                         }
                                         if ghost_button(ui, None, "取消", false).clicked() {
                                             app.canvas_tool = CanvasTool::Pan;
@@ -1811,10 +1850,12 @@ fn show_viewport(
         .inner_margin(Margin::symmetric(14, 0))
         .show(ui, |ui| {
             ui.set_height(toolbar_h);
-            let compact = ui.available_width() < 760.0;
+            let compact = ui.available_width() < 820.0;
+            let narrow = ui.available_width() < 634.0;
+            let tiny = ui.available_width() < 340.0;
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                if let Some(photo) = app.active_photo.clone() {
+                if let Some(photo) = app.active_photo.clone().filter(|_|!narrow) {
                     let name_max = if compact { 110.0 } else { 200.0 };
                     let short = truncate_to_width(
                         ui.painter(),
@@ -1905,6 +1946,21 @@ fn show_viewport(
                         }
                     }
 
+                    if !in_crop && app.active_decoded.is_some() {
+                        let t=app.develop.view_turn;
+                        let text=match t {
+                            1 => "90°",
+                            2 => "180°",
+                            3 => "270°",
+                            _ if compact => "旋转",
+                            _ => "临时旋转",
+                        };
+                        if ghost_button(ui,Some(Icon::Redo),text,t>0)
+                            .on_hover_text("仅将画布顺时针旋转 90°，切换照片复原，不影响保存或导出").clicked(){
+                            app.rotate_view();
+                        }
+                    }
+                    if tiny {return}
                     let bg_lbl = match app.stage_bg {
                         0 => "黑底",
                         2 => "18%灰",
@@ -2387,9 +2443,10 @@ fn show_adjust_panel(
         .inner_margin(Margin::symmetric(14, 7))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                if ghost_button(ui, Some(Icon::AutoWand), "自动显影", false)
-                    .on_hover_text("基于直方图自动优化曝光与白平衡")
-                    .clicked()
+                let applied=app.develop.last_auto.is_some() && app.auto_key()==app.develop.last_auto && !app.draft_dirty;
+                let auto=ui.add_enabled_ui(app.auto_ready(), |ui|ghost_button(ui, Some(Icon::AutoWand), if applied{"已自动调整"}else{"自动调整"}, false)).inner;
+                if auto.on_hover_text("自动调整曝光、色温和色调，保留锁定项")
+                    .on_disabled_hover_text(if applied{"已应用推荐值，调整参数后可重新计算"}else{"请等待画面加载，退出裁切并确保曝光或白平衡未锁定"}).clicked()
                 {
                     app.run_auto_develop(ctx, frame);
                 }
@@ -2402,9 +2459,9 @@ fn show_adjust_panel(
                         .as_ref()
                         .map(|p| p.locks.clone())
                         .unwrap_or_default();
-                    let had_inpaint = !app.draft.inpaint_strokes.is_empty();
+                    let reload_source = !app.draft.inpaint_strokes.is_empty() || app.draft.stack.is_some();
                     app.draft = merge_preserving_locks(&app.draft, &Recipe::default(), &locks);
-                    if had_inpaint {
+                    if reload_source {
                         app.reupload_inpainted_async(frame);
                     }
                     app.active_preset_id = None;
@@ -2425,6 +2482,20 @@ fn show_adjust_panel(
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            if let Some(plan) = &app.draft.stack {
+                let locked = app.active_photo.as_ref().is_some_and(|p| p.locks.iter().any(|s| s == "effects"));
+                let label = format!("{} · {} 张", plan.mode.label(), plan.frames.len() + 1);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(label);
+                    if ui.add_enabled(!locked, egui::Button::new("解除合成"))
+                        .on_hover_text("恢复主选原片，保留其他修图参数").clicked() {
+                        app.draft.stack = None;
+                        app.reupload_inpainted_async(frame);
+                        changed = true;
+                        committed = true;
+                    }
+                });
+            }
             // 1. 光线 (tone lock)
             let m_tone = app.draft.tone_modified();
             accordion_section(
@@ -2850,6 +2921,14 @@ fn show_adjust_panel(
                 },
             );
 
+            accordion_section(app,ui,"adaptive_detail",Icon::Film,"智能降噪与纹理",Some("effects"),
+                app.draft.effects.smart_denoise>0. || app.draft.effects.micro_detail>0.,false,
+                Some(|r|{r.effects.smart_denoise=0.;r.effects.micro_detail=0.;}),&mut changed,&mut committed,
+                |app,ui,locked,ch,cm|{
+                    pro_slider(ui,"智能降噪",&mut app.draft.effects.smart_denoise,0.0..=100.0,0.0,0,locked,None,ch,cm);
+                    pro_slider(ui,"精细纹理",&mut app.draft.effects.micro_detail,0.0..=100.0,0.0,0,locked,None,ch,cm);
+                });
+
             // 7. 胶片与氛围 (effects lock — 100% consistent with merge_preserving_locks("effects")!)
             let m_fx = app.draft.film_effects_modified();
             accordion_section(
@@ -2896,16 +2975,62 @@ fn show_adjust_panel(
                 m_port,
                 false,
                 Some(|r| {
-                    r.effects.skin_smooth = 0.0;
-                    r.effects.eye_enhance = 0.0;
-                    r.effects.teeth_whiten = 0.0;
+                    r.effects.portrait = Default::default();
+                    r.effects.faces.clear();
+                    r.effects.skin_shift = [0.0;3];
+                    r.effects.fabric = 0.0;
                 }),
                 &mut changed,
                 &mut committed,
                 |app, ui, locked, ch, cm| {
-                    pro_slider(ui, "频率分离磨皮", &mut app.draft.effects.skin_smooth, 0.0..=100.0, 0.0, 0, locked, None, ch, cm);
-                    pro_slider(ui, "眼神光增强", &mut app.draft.effects.eye_enhance, 0.0..=100.0, 0.0, 0, locked, None, ch, cm);
-                    pro_slider(ui, "自然齿白", &mut app.draft.effects.teeth_whiten, 0.0..=100.0, 0.0, 0, locked, None, ch, cm);
+                    app.develop.portrait_open=true;
+                    let count=app.active_sem_stats.face_count;
+                    if count>0 {
+                        ui.horizontal_wrapped(|ui| {
+                            for i in 0..=count {
+                                let name=if i==0 {"通用".to_owned()}else{format!("人物 {i}")};
+                                if ui.selectable_label(i==app.active_person,name).clicked(){app.active_person=i;}
+                            }
+                        });
+                        if count>1 {ui.small("人物从左到右编号，单独调整优先于通用设置");}
+                    } else if app.inpaint_busy {ui.small("正在分析面部区域…");}
+                    else if !app.active_sem_stats.parsed {
+                        if ui.link("设置 · 下载人脸分区，启用五官精修").clicked(){app.open_settings();app.local_models_tab=true;}
+                    } else {ui.small("当前照片未检测到人脸");}
+                    let id=app.active_person.min(count);
+                    let fx=&mut app.draft.effects;
+                    if id!=0 && fx.faces.contains_key(&id) && !locked && ui.small_button("此人恢复通用设置").clicked(){
+                        fx.faces.remove(&id); *ch=true; *cm=true;
+                    }
+                    let mut pt=fx.faces.get(&id).copied().unwrap_or(fx.portrait);
+                    let before=pt;
+                    if !locked && count>0 && ui.button("自然精修").on_hover_text("保留毛孔，均匀肤色与小范围光影，轻微补光").clicked(){
+                        pt=crate::recipe::Portrait{skin_smooth:35.,pore_keep:82.,blemish:45.,dodge_burn:38.,shine:30.,skin_even:36.,redness:28.,under_eye:25.,eye_enhance:20.,fill_light:12.,..Default::default()};
+                        *cm=true;
+                    }
+                    ui.add_space(4.); ui.small("皮肤质感");
+                    pro_slider(ui, "自然磨皮", &mut pt.skin_smooth, 0.0..=100.0, 0.0, 0, locked, None, ch, cm);
+                    pro_slider(ui, "纹理保留", &mut pt.pore_keep, 0.0..=100.0, 80.0, 0, locked, None, ch, cm);
+                    pro_slider(ui, "瑕疵修复", &mut pt.blemish, 0.0..=100.0, 0.0, 0, locked, None, ch, cm);
+                    pro_slider(ui, "光影均匀", &mut pt.dodge_burn, 0.0..=100.0, 0.0, 0, locked, None, ch, cm);
+                    pro_slider(ui, "油光控制", &mut pt.shine, 0.0..=100.0, 0.0, 0, locked, None, ch, cm);
+                    ui.add_space(4.); ui.small("肤色");
+                    pro_slider(ui, "肤色统一", &mut pt.skin_even, 0.0..=100.0, 0.0, 0, locked, None, ch, cm);
+                    pro_slider(ui, "减轻泛红", &mut pt.redness, 0.0..=100.0, 0.0, 0, locked, None, ch, cm);
+                    pro_slider(ui, "肤色明度", &mut pt.skin_light, -100.0..=100.0, 0.0, 0, locked, None, ch, cm);
+                    ui.add_space(4.); ui.small("五官与光线");
+                    pro_slider(ui, "黑眼圈淡化", &mut pt.under_eye, 0.0..=100.0, 0.0, 0, locked || count==0, None, ch, cm);
+                    pro_slider(ui, "眼神光", &mut pt.eye_enhance, 0.0..=100.0, 0.0, 0, locked || count==0, None, ch, cm);
+                    pro_slider(ui, "眼白净化", &mut pt.sclera, 0.0..=100.0, 0.0, 0, locked || count==0, None, ch, cm);
+                    pro_slider(ui, "自然齿白", &mut pt.teeth_whiten, 0.0..=100.0, 0.0, 0, locked || count==0, None, ch, cm);
+                    pro_slider(ui, "面部补光", &mut pt.fill_light, 0.0..=100.0, 0.0, 0, locked || count==0, None, ch, cm);
+                    if before!=pt {
+                        if id==0 {fx.portrait=pt;}else{fx.faces.insert(id,pt);}
+                        *ch=true;
+                    }
+                    ui.separator();
+                    if !app.onnx_status.clothes {ui.small("衣物平整需要在设置中下载服装分割模型");}
+                    pro_slider(ui,"衣物平整",&mut fx.fabric,0.0..=100.0,0.0,0,locked || !app.onnx_status.clothes,None,ch,cm);
                 },
             );
 
@@ -3238,28 +3363,38 @@ fn show_adjust_panel(
                 &mut changed,
                 &mut committed,
                 |app, ui, locked, ch, cm| {
+                    let staging=app.canvas_tool==CanvasTool::Crop;
+                    let (mut angle_changed,mut angle_done)=(false,false);
                     pro_slider_styled(
                         ui,
                         "水平拉直",
-                        &mut app.draft.geometry.rotate,
+                        if staging{&mut app.develop.crop_angle}else{&mut app.draft.geometry.rotate},
                         -45.0..=45.0,
                         0.0,
                         1,
                         locked,
                         None,
                         SliderStyle { unit: "°", signed: true, perceptual_kelvin: false },
-                        ch,
-                        cm,
+                        &mut angle_changed,
+                        &mut angle_done,
                     );
+                    if !staging{*ch|=angle_changed;*cm|=angle_done;}
                     pro_slider(ui, "垂直透视", &mut app.draft.geometry.vertical, -100.0..=100.0, 0.0, 0, locked, None, ch, cm);
                     pro_slider(ui, "水平透视", &mut app.draft.geometry.horizontal, -100.0..=100.0, 0.0, 0, locked, None, ch, cm);
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                        if !locked && ghost_button(ui, None, "旋转 90°", false).clicked() {
-                            app.draft.geometry.turn = (app.draft.geometry.turn + 1) % 4;
-                            *ch = true;
-                            *cm = true;
+                        for (label,steps) in [("左转 90°",3),("右转 90°",1)] {
+                            if !locked && ghost_button(ui,None,label,false).clicked() {
+                                if app.canvas_tool==CanvasTool::Crop {app.rotate_crop(steps);}
+                                else {
+                                    app.develop.view_turn=0;
+                                    super::develop::rotate_recipe(&mut app.draft,steps);
+                                    app.ai_roi=None;
+                                    app.reupload_inpainted_async(frame);
+                                    *ch=true;*cm=true;
+                                }
+                            }
                         }
                         if !locked && ghost_button(ui, None, "水平翻转", app.draft.geometry.flip_h).clicked() {
                             app.draft.geometry.flip_h = !app.draft.geometry.flip_h;
@@ -3277,7 +3412,8 @@ fn show_adjust_panel(
                         .as_ref()
                         .map(|d| (d.width, d.height))
                         .unwrap_or((3, 2));
-                    let (rot_w, rot_h) = if app.draft.geometry.turn % 2 == 1 {
+                    let turns=app.draft.geometry.turn+if staging{app.develop.crop_turn}else{0};
+                    let (rot_w, rot_h) = if turns % 2 == 1 {
                         (src_h, src_w)
                     } else {
                         (src_w, src_h)
@@ -3294,7 +3430,8 @@ fn show_adjust_panel(
                             ("原比例", None),
                         ] {
                             let target_crop = ratio_opt.map(|r| compute_aspect_crop(rot_w, rot_h, r));
-                            let active = match (app.draft.geometry.crop, target_crop) {
+                            let current=if staging{app.crop_aspect.map(|_|app.crop_draft)}else{app.draft.geometry.crop};
+                            let active = match (current, target_crop) {
                                 (None, None) => true,
                                 (Some(a), Some(b)) => {
                                     (a[0] - b[0]).abs() < 0.01
@@ -3305,9 +3442,14 @@ fn show_adjust_panel(
                                 _ => false,
                             };
                             if !locked && ghost_button(ui, None, name, active).clicked() {
-                                app.draft.geometry.crop = target_crop;
-                                *ch = true;
-                                *cm = true;
+                                if staging{
+                                    app.crop_draft=target_crop.unwrap_or([0.,0.,1.,1.]);
+                                    app.crop_aspect=ratio_opt;
+                                }else{
+                                    app.draft.geometry.crop = target_crop;
+                                    *ch = true;
+                                    *cm = true;
+                                }
                             }
                         }
                     });
@@ -3367,7 +3509,7 @@ fn show_presets_panel(
     let look_locked = locks.iter().any(|l| l == "look");
     let cur_pid = app.active_id.unwrap_or(0);
 
-    // 1. Compact Header: Search + Single-row Category Dropdown + Action Strip
+    // Keep search and categories visible while scrolling through presets.
     egui::Frame::NONE
         .inner_margin(Margin {
             left: 14,
@@ -3376,7 +3518,7 @@ fn show_presets_panel(
             bottom: 8,
         })
         .show(ui, |ui| {
-            // Search + Category compact row
+            // Search field
             egui::Frame::NONE
                 .fill(BG_INPUT)
                 .corner_radius(CornerRadius::same(6))
@@ -3401,45 +3543,26 @@ fn show_presets_panel(
                 });
 
             ui.add_space(7.0);
-            // Single-row Category Selector + Ecosystem Actions (replaces 3-row pill wall!)
+            // Pinned category shortcuts stay available as the preset list scrolls.
             let custom_cnt = app.presets.iter().filter(|p| !p.builtin).count();
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                for category in ["全部", "我的", "富士", "柯达/电影", "经典相机", "人像",
+                                 "风光", "大师/旅拍", "创意/复古", "黑白"] {
+                    let label = if category == "我的" && custom_cnt > 0 {
+                        format!("我的 {custom_cnt}")
+                    } else {
+                        category.to_owned()
+                    };
+                    if ui.selectable_label(app.preset_category == category, label).clicked() {
+                        app.preset_category = category.into();
+                        app.preset_search.clear();
+                    }
+                }
+            });
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
-                let cat_disp = if app.preset_category == "我的" && custom_cnt > 0 {
-                    format!("我的 ({custom_cnt})")
-                } else {
-                    app.preset_category.clone()
-                };
-                egui::ComboBox::from_id_salt("preset_cat_cb")
-                    .width(106.0)
-                    .selected_text(cat_disp)
-                    .show_ui(ui, |ui| {
-                        for cat in [
-                            "全部",
-                            "富士",
-                            "柯达/电影",
-                            "经典相机",
-                            "人像",
-                            "风光",
-                            "大师/旅拍",
-                            "创意/复古",
-                            "黑白",
-                            "我的",
-                        ] {
-                            let lbl = if cat == "我的" && custom_cnt > 0 {
-                                format!("我的 ({custom_cnt})")
-                            } else {
-                                cat.to_string()
-                            };
-                            if ui
-                                .selectable_label(app.preset_category == cat, lbl)
-                                .clicked()
-                            {
-                                app.preset_category = cat.into();
-                            }
-                        }
-                    });
-
+                ui.label(egui::RichText::new("管理预设").size(FONT_XS).color(MUTED));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     if icon_button(
@@ -3685,6 +3808,7 @@ fn show_presets_panel(
     let mut delete_req: Option<i64> = None;
 
     egui::ScrollArea::vertical()
+        .id_salt(("preset_grid", &app.preset_category))
         .auto_shrink([false, false])
         .show(ui, |ui| {
             egui::Frame::NONE
@@ -4051,12 +4175,53 @@ fn show_presets_panel(
 /// - Hover-Previewable 3-Style Candidate Cards (zero undo spam!)
 /// - Collapsed Live Reasoning Bar + Structured Parameter Diff Cards
 /// - Instant Stop feedback + Steer Echo + Contextual Empty-State Suggestions Only
+// Measure each chip before wrapping. Framed labels otherwise wrap Chinese one glyph per line.
+fn diff_chips(ui: &mut egui::Ui, diff: &[(String, String)]) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::splat(4.0);
+        let width = ui.max_rect().width().max(48.0);
+        for (name, value) in diff {
+            let label = format!("{name} {value}");
+            let font = FontId::proportional(FONT_XS);
+            let short = truncate_to_width(ui.painter(), &label, font.clone(), width - 14.0);
+            let text = ui.painter().layout_no_wrap(short, font, INK_SUB);
+            let (r, response) = ui.allocate_exact_size(text.size() + Vec2::new(12.0, 6.0), Sense::hover());
+            ui.painter().rect_filled(r, 4.0, BG_CARD);
+            ui.painter().galley(r.min + Vec2::new(6.0, 3.0), text, INK_SUB);
+            response.on_hover_text(label);
+        }
+    });
+}
+
+fn assistant_text(ui: &mut egui::Ui, text: &str) {
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 3.0;
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                ui.add_space(4.0);
+                continue;
+            }
+            let title = trimmed.starts_with('#');
+            let mut body = trimmed.trim_start_matches('#').trim().replace("**", "");
+            if body.starts_with('|') {
+                if body.chars().all(|c| "|-: ".contains(c)) { continue; }
+                body = body.trim_matches('|').split('|').map(str::trim).collect::<Vec<_>>().join("   ·   ");
+            }
+            let mut rich = egui::RichText::new(body).size(FONT_SM).color(INK_SUB);
+            if title { rich = rich.font(bold_font(FONT_SM)).color(INK); }
+            ui.add(egui::Label::new(rich).wrap());
+        }
+    });
+}
+
 fn show_chat_panel(
     app: &mut PortraitApp,
     ctx: &egui::Context,
     frame: &eframe::Frame,
     ui: &mut egui::Ui,
 ) {
+    app.sync_session(ctx);
     let running = app.ai_rx.is_some();
     let full = ui.available_rect_before_wrap();
     let panel_w = full.width();
@@ -4064,7 +4229,7 @@ fn show_chat_panel(
     let inner_w = (panel_w - pad_x * 2.0).max(200.0);
 
     // Compact adaptive layout — composer never permanently eats 224px once chatting starts!
-    let show_chips = !running && app.chat_log.is_empty();
+    let show_chips = !running && app.session.entries.is_empty();
     let desired_footer: f32 = if running {
         98.0
     } else if show_chips {
@@ -4087,6 +4252,7 @@ fn show_chat_panel(
             .fill(BG_PANEL)
             .inner_margin(Margin::symmetric(12, 8))
             .show(ui, |ui| {
+                app.session_bar(ui, ctx);
                 ui.horizontal(|ui| {
                     if !running {
                         if let Some(pick) = segmented_control(
@@ -4095,6 +4261,7 @@ fn show_chat_panel(
                             usize::from(app.workspace_mode),
                         ) {
                             app.workspace_mode = pick == 1;
+                            app.sync_session(ctx);
                         }
                     } else {
                         ui.label(
@@ -4109,15 +4276,6 @@ fn show_chat_panel(
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
-                        if !running
-                            && !app.chat_log.is_empty()
-                            && icon_button(ui, Icon::Trash, "清空对话记录", false, true).clicked()
-                        {
-                            app.chat_log.clear();
-                            app.ai_step_log.clear();
-                            app.ai_candidates.clear();
-                            app.ai_active_candidate = None;
-                        }
                         if !running
                             && icon_button(
                                 ui,
@@ -4138,7 +4296,7 @@ fn show_chat_panel(
                                 app.set_reference_photo(ctx, p);
                             }
                         }
-                        if app.taste_profile.samples > 0 {
+                        if app.taste_profile.samples > 0 && panel_w > 370.0 {
                             ui.label(
                                 egui::RichText::new(format!("记忆 {}", app.taste_profile.samples))
                                     .font(FontId::monospace(FONT_XS))
@@ -4167,12 +4325,13 @@ fn show_chat_panel(
 
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
+            .id_salt(("chat_timeline", app.session.id.clone()))
             .stick_to_bottom(true)
             .show(ui, |ui| {
                 egui::Frame::NONE
                     .inner_margin(Margin::symmetric(12, 10))
                     .show(ui, |ui| {
-                        ui.set_width(inner_w);
+                        ui.set_width(inner_w.min(ui.available_width()));
 
                         // Unified Reference Photo Card (split view + quick match + extract preset)
                         if let Some(ref_path) = app.reference_path.clone() {
@@ -4299,14 +4458,17 @@ fn show_chat_panel(
                         }
 
                         // Hover-Previewable 3-Style Candidate Cards!
-                        if !app.ai_candidates.is_empty() {
+                        if !app.ai_candidates.is_empty() && app.candidate_photo == app.active_id && running {
+                            ui.label(egui::RichText::new("AI 正在比较风格，无需选择。完成后可试用其他方案。")
+                                .size(FONT_XS).color(MUTED));
+                        } else if !app.ai_candidates.is_empty() && app.candidate_photo == app.active_id {
                             egui::Frame::NONE
                                 .fill(BG_CARD)
                                 .corner_radius(CornerRadius::same(6))
                                 .inner_margin(Margin::same(8))
                                 .show(ui, |ui| {
                                     ui.label(
-                                        egui::RichText::new("候选风格方案 · 悬停实时预览，点击应用")
+                                        egui::RichText::new("其他风格可选 · 悬停预览，点击应用到当前照片")
                                             .font(bold_font(FONT_XS))
                                             .color(MUTED),
                                     );
@@ -4358,14 +4520,18 @@ fn show_chat_panel(
                                                 ACCENT,
                                             );
                                         }
-                                         // 60 FPS Hover Preview without polluting Undo stack!
-                                         if cresp.hovered() {
-                                             app.preset_hover =
-                                                 Some((format!("AI 候选 · {cname}"), crec.clone()));
-                                         }
-                                         if cresp.clicked() && !running {
-                                             apply_cand = Some((idx, cname, crec));
-                                         }
+                                        let cresp = cresp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                                        if cresp.hovered() || cresp.clicked() {
+                                            let mut style = crec;
+                                            style.geometry = app.draft.geometry.clone();
+                                            let locks = app.active_photo.as_ref().map(|p| p.locks.as_slice()).unwrap_or_default();
+                                            let style = merge_preserving_locks(&app.draft, &style, locks);
+                                            if cresp.clicked() {
+                                                apply_cand = Some((idx, cname, style));
+                                            } else {
+                                                app.preset_hover = Some((format!("AI 候选 · {cname}"), style));
+                                            }
+                                        }
                                         ui.add_space(4.0);
                                     }
                                 });
@@ -4421,10 +4587,10 @@ fn show_chat_panel(
                         }
 
                         // Empty Welcome State
-                        if app.chat_log.is_empty() && app.streaming_buf.is_empty() && !running {
+                        if app.session.entries.is_empty() && app.streaming_buf.is_empty() && !running {
                             ui.add_space(6.0);
                             ui.label(
-                                egui::RichText::new("暗房 AI 协同副驾驶")
+                                egui::RichText::new("AI 修图助手")
                                     .font(bold_font(FONT_MD))
                                     .color(INK),
                             );
@@ -4447,7 +4613,7 @@ fn show_chat_panel(
                         }
 
                         // Chat & Structured Diff Commit Cards
-                        for entry in &app.chat_log {
+                        for entry in &app.session.entries {
                             match entry.kind.as_str() {
                                 "user" => {
                                     ui.with_layout(
@@ -4500,7 +4666,7 @@ fn show_chat_panel(
                                         .corner_radius(CornerRadius::same(6))
                                         .inner_margin(Margin::same(9))
                                         .show(ui, |ui| {
-                                            ui.set_width(inner_w - 18.0);
+                                            ui.set_width((ui.available_width() - 2.0).min(inner_w - 22.0));
                                             ui.horizontal(|ui| {
                                                 let (ir, _) = ui.allocate_exact_size(
                                                     Vec2::splat(13.0),
@@ -4546,23 +4712,8 @@ fn show_chat_panel(
                                                 );
                                             });
                                             if !entry.diff.is_empty() {
-                                                ui.add_space(5.0);
-                                                ui.horizontal_wrapped(|ui| {
-                                                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                                                    for (k, v) in &entry.diff {
-                                                        egui::Frame::NONE
-                                                            .fill(BG_CARD)
-                                                            .corner_radius(CornerRadius::same(4))
-                                                            .inner_margin(Margin::symmetric(6, 2))
-                                                            .show(ui, |ui| {
-                                                                ui.label(
-                                                                    egui::RichText::new(format!("{k} {v}"))
-                                                                        .font(FontId::monospace(FONT_XS))
-                                                                        .color(INK_SUB),
-                                                                );
-                                                            });
-                                                    }
-                                                });
+                                                ui.add_space(3.0);
+                                                diff_chips(ui, &entry.diff);
                                             }
                                         });
                                 }
@@ -4580,13 +4731,7 @@ fn show_chat_panel(
                                             );
                                         });
                                 }
-                                _ => {
-                                    ui.label(
-                                        egui::RichText::new(&entry.text)
-                                            .size(FONT_SM)
-                                            .color(INK_SUB),
-                                    );
-                                }
+                                _ => assistant_text(ui, &entry.text),
                             }
                             ui.add_space(7.0);
                         }
@@ -4651,17 +4796,17 @@ fn show_chat_panel(
             app.open_photo(pid, frame, true);
         }
         if let Some((idx, cname, crec)) = apply_cand {
-            let locks = app
-                .active_photo
-                .as_ref()
-                .map(|p| p.locks.clone())
-                .unwrap_or_default();
-            app.ai_active_candidate = Some(idx);
             app.last_ai_baseline = None;
-            app.draft = merge_preserving_locks(&app.draft, &crec, &locks);
+            app.draft = crec;
             app.draft_dirty = true;
             app.hist_dirty = true;
             app.commit_draft_if_dirty_with_frame(&format!("AI 候选 · {cname}"), Some(frame));
+            if app.draft_dirty {
+                app.notify(ctx, "应用失败，请检查当前照片的版本或保护状态");
+            } else {
+                app.ai_active_candidate = Some(idx);
+                app.notify(ctx, format!("已应用 {cname}，可撤销"));
+            }
             app.sync_active_lut(frame);
             app.update_histogram(ctx, frame, true);
         }
@@ -4739,7 +4884,7 @@ fn show_chat_panel(
                                                 .push(text.clone());
                                         }
                                         // Immediate UI echo so photographer knows steer was accepted!
-                                        app.chat_log.push(ChatEntry {
+                                        app.session.entries.push(ChatEntry {
                                             kind: "steer".into(),
                                             text,
                                             diff: Vec::new(),
@@ -4779,6 +4924,7 @@ fn show_chat_panel(
                                     );
                                     if cresp.clicked() {
                                         app.workspace_mode = *is_ws;
+                                        app.sync_session(ctx);
                                         app.chat_input = (*label).into();
                                     }
                                 }

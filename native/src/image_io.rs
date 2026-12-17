@@ -197,10 +197,11 @@ fn convert_icc_to_srgb_inplace(rgb_srgb_encoded: &mut [[f32; 3]], icc_bytes: &[u
 /// Native Windows 11 WIC decoder for HEIC / HEIF / AVIF using built-in OS codecs,
 /// also extracting any embedded Display P3 / wide-gamut ICC profile via `IWICColorContext`.
 #[cfg(windows)]
-fn decode_via_wic(path: &Path) -> Result<(DynamicImage, Option<Vec<u8>>)> {
-    use windows::core::HSTRING;
+fn decode_via_wic(path: &Path, preview: Option<u32>) -> Result<(DynamicImage, Option<Vec<u8>>)> {
+    use windows::core::{HSTRING, Interface};
     use windows::Win32::Graphics::Imaging::{
         CLSID_WICImagingFactory, GUID_WICPixelFormat32bppRGBA, IWICColorContext,
+        IWICBitmapSource, WICBitmapInterpolationModeFant,
         IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom,
         WICColorContextProfile, WICDecodeMetadataCacheOnLoad,
     };
@@ -259,10 +260,25 @@ fn decode_via_wic(path: &Path) -> Result<(DynamicImage, Option<Vec<u8>>)> {
             }
             let mut w = 0u32;
             let mut h = 0u32;
-            frame.GetSize(&mut w, &mut h)?;
+            let mut source: IWICBitmapSource = if preview.is_some_and(|limit| limit <= 360) {
+                // Prefer the embedded bitmap. WIC can scale the codec output before
+                // CopyPixels, so the library never allocates a full-size RGBA frame.
+                frame.GetThumbnail().or_else(|_| frame.cast())?
+            } else {
+                frame.cast()?
+            };
+            source.GetSize(&mut w, &mut h)?;
+            if let Some(limit) = preview.filter(|&limit| w.max(h) > limit) {
+                let scale = limit as f64 / w.max(h) as f64;
+                w = ((w as f64 * scale).round() as u32).max(1);
+                h = ((h as f64 * scale).round() as u32).max(1);
+                let scaler = factory.CreateBitmapScaler()?;
+                scaler.Initialize(&source, w, h, WICBitmapInterpolationModeFant)?;
+                source = scaler.cast()?;
+            }
             let converter = factory.CreateFormatConverter()?;
             converter.Initialize(
-                &frame,
+                &source,
                 &GUID_WICPixelFormat32bppRGBA,
                 WICBitmapDitherTypeNone,
                 None,
@@ -284,7 +300,7 @@ fn decode_via_wic(path: &Path) -> Result<(DynamicImage, Option<Vec<u8>>)> {
 }
 
 #[cfg(not(windows))]
-fn decode_via_wic(path: &Path) -> Result<(DynamicImage, Option<Vec<u8>>)> {
+fn decode_via_wic(path: &Path, preview: Option<u32>) -> Result<(DynamicImage, Option<Vec<u8>>)> {
     bail!("非 Windows 平台暂不支持 WIC 解码: {}", path.display())
 }
 
@@ -652,6 +668,45 @@ pub fn extract_raw_fast_preview(path: &Path, max_dim: u32) -> Option<DecodedImag
     })
 }
 
+/// A library preview never enters the full-resolution RAW development pipeline.
+pub fn library_preview(path: &Path, limit: u32) -> Result<image::RgbaImage> {
+    let img = if is_raw_path(path) {
+        let raw = RawSource::new(path)?;
+        let decoder = rawler::get_decoder(&raw)?;
+        let params = RawDecodeParams::default();
+        let small = || decoder.thumbnail_image(&raw, &params).ok().flatten();
+        let large = || decoder.preview_image(&raw, &params).ok().flatten();
+        let thumb = if limit <= 360 {
+            small().or_else(large)
+        } else {
+            large().or_else(small)
+        }
+        .context("RAW 无内嵌预览，请进入修图查看")?;
+        if thumb.width().max(thumb.height()) > limit {
+            thumb.thumbnail(limit, limit)
+        } else {
+            thumb
+        }
+    } else {
+        #[cfg(windows)]
+        let (img, icc) = decode_via_wic(path, Some(limit))?;
+        #[cfg(not(windows))]
+        let (img, icc) = (image::open(path)?.thumbnail(limit, limit), None::<Vec<u8>>);
+        if let Some(profile) = icc {
+            let mut rgb = img.to_rgb32f();
+            let mut values: Vec<_> = rgb.pixels().map(|p| p.0).collect();
+            convert_icc_to_srgb_inplace(&mut values, &profile);
+            for (pixel, color) in rgb.pixels_mut().zip(values) {
+                pixel.0 = color;
+            }
+            DynamicImage::ImageRgb32F(rgb)
+        } else {
+            img
+        }
+    };
+    Ok(apply_exif_orientation(img, read_exif(path).orientation).into_rgba8())
+}
+
 fn pack_linear_f16(rgb: &[[f32; 3]]) -> Vec<u16> {
     let mut out = Vec::with_capacity(rgb.len() * 4);
     let one = f16::from_f32(1.0).to_bits();
@@ -759,7 +814,7 @@ pub fn decode_photo(path: &Path, max_dim: Option<u32>) -> Result<DecodedImage> {
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
     let (mut img, wic_icc) = if WIC_EXTS.contains(&ext_l.as_str()) {
-        decode_via_wic(path)?
+        decode_via_wic(path, None)?
     } else {
         let d = image::open(path).with_context(|| format!("无法解码图片: {}", path.display()))?;
         (d, None)
@@ -2076,6 +2131,10 @@ DOMAIN_MAX 0.9 0.9 0.9
         let p1 = unique_export_path(&dir, "DSC001", "jpg");
         let rgba = vec![120u8, 130, 140, 255].repeat(16);
         export_atomic_highbit(&rgba, None, 4, 4, &p1, "JPEG", 92, None).unwrap();
+        let original = std::fs::read(&p1).unwrap();
+        let changed = [20u8, 30, 40, 255].repeat(16);
+        assert!(export_atomic_highbit(&changed, None, 4, 4, &p1, "JPEG", 92, None).is_err());
+        assert_eq!(std::fs::read(&p1).unwrap(), original);
         let p2 = unique_export_path(&dir, "DSC001", "jpg");
         assert_ne!(p1, p2);
         export_atomic_highbit(&rgba, None, 4, 4, &p2, "JPEG", 92, None).unwrap();

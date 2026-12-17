@@ -1,8 +1,14 @@
 pub mod icons;
 pub mod panels;
+mod sessions;
+mod develop;
+mod models;
+mod series;
+use crate::catalog::chat::{ChatEntry, Session};
 
 use crate::catalog::{
-    Catalog, FolderSummary, LutEntry, NamedVersion, PhotoRecord, PresetRecord, TasteProfile,
+    import::ImportTask, Catalog, FolderSummary, LibraryItem, LutEntry, NamedVersion, PhotoRecord,
+    PresetRecord, TasteProfile,
 };
 use crate::gpu::{effective_dimensions, GpuPhotoResources, HeadlessGpu, LutUniformInfo};
 use crate::harness::{detect_scene_bucket, spawn_harness, HarnessEvent, HarnessRequest};
@@ -10,7 +16,7 @@ use crate::image_io::{
     apply_text_watermark_rgba8, auto_develop_suggestion, compute_aesthetic_stats,
     compute_histogram, decode_photo, encode_jpeg_bytes, export_atomic_highbit,
     extract_raw_exif, extract_raw_fast_preview, lookup_lensfun_profile, parse_cube_lut,
-    unique_export_path, AestheticStats, DecodedImage, HistogramStats,
+    library_preview, read_exif, unique_export_path, AestheticStats, DecodedImage, HistogramStats, PhotoMeta,
 };
 use crate::llm::{list_models, probe_connection, Protocol, ProviderConfig, PRESETS};
 use crate::recipe::{apply_style_from, merge_preserving_locks, MaskKind, MaskLayer, Recipe};
@@ -91,12 +97,19 @@ pub enum LibrarySort {
     Edited,
 }
 
-#[derive(Debug, Clone)]
-pub struct ChatEntry {
-    pub kind: String,
-    pub text: String,
-    pub diff: Vec<(String, String)>,
-    pub photo_id: Option<i64>,
+type LibraryRows = Arc<Vec<Arc<LibraryItem>>>;
+
+#[derive(PartialEq)]
+struct LibraryFilter {
+    folder: String,
+    query: String,
+    semantic: bool,
+    stars: u8,
+    flag: i8,
+    color: String,
+    state: String,
+    sort: LibrarySort,
+    desc: bool,
 }
 
 pub struct PortraitApp {
@@ -109,13 +122,21 @@ pub struct PortraitApp {
 
     // Workspace chrome visibility (Tab / F)
     pub show_inspector: bool,
+    develop: develop::DevelopState,
     pub show_filmstrip: bool,
     pub show_shortcuts: bool,
     pub show_snapshots_popover: bool,
-    pub show_advanced_vision: bool,
+    pub local_models_tab: bool,
+    model_task:Option<crate::models::Download>,
+    model_scan:Option<mpsc::Receiver<OnnxPackStatus>>,
+    model_scan_notice:bool,
+    download_message:(String,bool),
 
-    pub photos: Vec<PhotoRecord>,
+    pub photos: Vec<Arc<LibraryItem>>,
+    visible_cache: Option<(LibraryFilter, LibraryRows)>,
     pub folders: Vec<FolderSummary>,
+    picked_count: usize,
+    edited_count: usize,
     pub folder_filter: String,
     pub search_query: String,
     pub semantic_search: bool,
@@ -153,19 +174,21 @@ pub struct PortraitApp {
     pub active_lut_info: Option<LutUniformInfo>,
     pub decode_seq: u64,
     pub decoding: bool,
-    pub decode_rx: Option<mpsc::Receiver<(u64, i64, Result<DecodedImage, String>)>>,
+    pub decode_rx: Option<mpsc::Receiver<(u64, i64, Result<(DecodedImage, PhotoMeta), String>)>>,
     pub fast_raw_rx: Option<mpsc::Receiver<(u64, i64, DecodedImage)>>,
 
     // Async background inpaint so big photos never freeze UI thread
     pub inpaint_seq: u64,
     pub inpaint_busy: bool,
-    pub inpaint_rx: Option<mpsc::Receiver<(u64, i64, DecodedImage, VisionMaps)>>,
+    pub inpaint_rx: Option<mpsc::Receiver<(u64,i64,Result<(DecodedImage,VisionMaps),String>)>>,
+    vision_cancel:Option<Arc<AtomicBool>>,
 
     // High-res compare view textures for real 200% focus inspection
     pub compare_hires: HashMap<i64, TextureHandle>,
     pub compare_hires_order: VecDeque<i64>,
     pub compare_hires_loading: HashSet<i64>,
-    pub compare_hires_req_tx: mpsc::Sender<(i64, PathBuf)>,
+    compare_hires_failed: HashSet<i64>,
+    pub compare_hires_req_tx: mpsc::SyncSender<(i64, PathBuf)>,
     pub compare_hires_res_rx: mpsc::Receiver<(i64, Option<ColorImage>)>,
 
     pub histogram: HistogramStats,
@@ -220,16 +243,17 @@ pub struct PortraitApp {
     pub thumb_order: VecDeque<String>,
     pub failed_thumbs: HashSet<String>,
     pub thumb_loading: HashSet<String>,
-    pub thumb_req_tx: mpsc::Sender<(String, PathBuf)>,
+    pub thumb_req_tx: mpsc::SyncSender<Arc<LibraryItem>>,
     pub thumb_res_rx: mpsc::Receiver<(String, Option<ColorImage>)>,
 
-    pub import_rx: Option<mpsc::Receiver<Result<(usize, usize), String>>>,
+    pub import_task: Option<ImportTask>,
+    library_rx: Option<mpsc::Receiver<anyhow::Result<Vec<Arc<LibraryItem>>>>>,
     pub export_rx: Option<mpsc::Receiver<Result<(usize, usize, PathBuf), String>>>,
+    saving_copy: bool,
     pub cull_rx: Option<mpsc::Receiver<Result<(usize, usize, usize), String>>>,
     pub probe_rx: Option<mpsc::Receiver<Result<String, String>>>,
     pub models_rx: Option<mpsc::Receiver<Result<Vec<String>, String>>>,
     pub task_progress: Arc<Mutex<(usize, usize)>>,
-    pub import_cancel: Option<Arc<AtomicBool>>,
     pub export_cancel: Option<Arc<AtomicBool>>,
     pub cull_cancel: Option<Arc<AtomicBool>>,
     pub toast: Option<(String, f64, Option<PathBuf>)>,
@@ -240,10 +264,14 @@ pub struct PortraitApp {
     pub draft_key_input: String,
     pub has_saved_key: bool,
     pub fetched_models: Vec<String>,
+    manual_model: bool,
+    model_fetch_at: Option<std::time::Instant>,
     pub settings_status: (String, bool),
     pub max_turns: usize,
     pub custom_skill: String,
     pub taste_profile: TasteProfile,
+    series: Option<series::Job>,
+    pub active_person: u8,
     pub onnx_status: OnnxPackStatus,
 
     pub show_export: bool,
@@ -258,6 +286,7 @@ pub struct PortraitApp {
 
     pub reference_path: Option<PathBuf>,
     pub reference_thumb: Option<TextureHandle>,
+    pub candidate_photo: Option<i64>,
     pub ai_candidates: Vec<(String, Recipe)>,
     pub ai_active_candidate: Option<usize>,
     pub last_ai_baseline: Option<(i64, String, Recipe)>,
@@ -266,7 +295,8 @@ pub struct PortraitApp {
     pub workspace_mode: bool,
     pub consented_scopes: HashSet<(String, String, bool, bool)>,
     pub pending_consent_prompt: Option<String>,
-    pub chat_log: Vec<ChatEntry>,
+    session: Session,
+    browser: sessions::SessionBrowser,
     pub ai_step_log: Vec<String>,
     pub ai_steps_expanded: bool,
     pub ai_progress: Option<(usize, usize, String)>,
@@ -296,12 +326,10 @@ pub fn draw_contained_thumb(
         (box_rect.width(), box_rect.width() / img_aspect)
     };
     let draw_rect = Rect::from_center_size(box_rect.center(), Vec2::new(w, h));
-    ui.put(
-        draw_rect,
-        egui::Image::new(egui::load::SizedTexture::new(tex.id(), Vec2::new(w, h)))
-            .corner_radius(CornerRadius::same(corner))
-            .fit_to_exact_size(Vec2::new(w, h)),
-    );
+    egui::Image::new(egui::load::SizedTexture::new(tex.id(), Vec2::new(w, h)))
+        .corner_radius(CornerRadius::same(corner))
+        .fit_to_exact_size(Vec2::new(w, h))
+        .paint_at(ui, draw_rect);
 }
 
 /// Cursor-anchored zoom math: keeps the photo point under `cursor_norm` (`0..1` inside draw_rect) fixed!
@@ -370,37 +398,39 @@ impl PortraitApp {
         let custom_skill = catalog.get_setting("custom_skill").unwrap_or_default();
         let last_batch_id = catalog.latest_batch_id();
         let taste_profile = catalog.load_taste_profile();
-        let onnx_status = OnnxPackStatus::scan(&catalog.root_dir);
+        crate::vision::set_idle_seconds(catalog.get_setting("model_idle_secs").and_then(|s|s.parse().ok()).unwrap_or(60));
+        let onnx_status=OnnxPackStatus{models_dir:catalog.root_dir.join("models"),..Default::default()};
+        let model_scan=Some(models::scan_background(catalog.root_dir.clone()));
 
-        // Dedicated background thumbnail decoder thread
-        let (thumb_req_tx, thumb_req_rx) = mpsc::channel::<(String, PathBuf)>();
+        // A fast scroll must not queue the entire library. Visible cards retry on repaint.
+        let thumb_dir = catalog.thumb_dir.clone();
+        let (thumb_req_tx, thumb_req_rx) = mpsc::sync_channel::<Arc<LibraryItem>>(4);
         let (thumb_res_tx, thumb_res_rx) = mpsc::channel::<(String, Option<ColorImage>)>();
         std::thread::spawn(move || {
-            while let Ok((hash, path)) = thumb_req_rx.recv() {
-                let ci = image::open(&path).ok().map(|img| {
-                    let rgba = img.to_rgba8();
-                    let (w, h) = rgba.dimensions();
-                    ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba)
-                });
-                if thumb_res_tx.send((hash, ci)).is_err() {
+            while let Ok(photo) = thumb_req_rx.recv() {
+                // One corrupt file must not take the entire thumbnail worker down.
+                let ci = std::panic::catch_unwind(|| photo.load_thumb(&thumb_dir))
+                    .ok().and_then(Result::ok).map(|rgba| {
+                        let (w, h) = rgba.dimensions();
+                        ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba)
+                    });
+                if thumb_res_tx.send((photo.thumb_key(), ci)).is_err() {
                     break;
                 }
             }
         });
 
         // Dedicated background high-res decoder for Compare View 200% focus inspection
-        let (compare_hires_req_tx, compare_hires_req_rx) = mpsc::channel::<(i64, PathBuf)>();
+        let (compare_hires_req_tx, compare_hires_req_rx) = mpsc::sync_channel::<(i64, PathBuf)>(4);
         let (compare_hires_res_tx, compare_hires_res_rx) =
             mpsc::channel::<(i64, Option<ColorImage>)>();
         std::thread::spawn(move || {
             while let Ok((pid, path)) = compare_hires_req_rx.recv() {
-                let ci = decode_photo(&path, Some(1600)).ok().map(|dec| {
-                    let rgba = dec.to_srgb_rgba8();
-                    ColorImage::from_rgba_unmultiplied(
-                        [dec.width as usize, dec.height as usize],
-                        &rgba,
-                    )
-                });
+                let ci = std::panic::catch_unwind(|| library_preview(&path, 1600))
+                    .ok().and_then(Result::ok).map(|rgba| {
+                        let (w, h) = rgba.dimensions();
+                        ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba)
+                    });
                 if compare_hires_res_tx.send((pid, ci)).is_err() {
                     break;
                 }
@@ -415,12 +445,16 @@ impl PortraitApp {
             view: ViewMode::Library,
             tab: InspectorTab::Adjust,
             show_inspector: true,
+            develop: Default::default(),
             show_filmstrip: true,
             show_shortcuts: false,
             show_snapshots_popover: false,
-            show_advanced_vision: false,
+            local_models_tab:false,model_task:None,model_scan,model_scan_notice:false,download_message:Default::default(),
             photos: Vec::new(),
+            visible_cache: None,
             folders: Vec::new(),
+            picked_count: 0,
+            edited_count: 0,
             folder_filter: String::new(),
             search_query: String::new(),
             semantic_search: false,
@@ -461,10 +495,11 @@ impl PortraitApp {
             fast_raw_rx: None,
             inpaint_seq: 0,
             inpaint_busy: false,
-            inpaint_rx: None,
+            inpaint_rx: None,vision_cancel:None,
             compare_hires: HashMap::new(),
             compare_hires_order: VecDeque::new(),
             compare_hires_loading: HashSet::new(),
+            compare_hires_failed: HashSet::new(),
             compare_hires_req_tx,
             compare_hires_res_rx,
             histogram: HistogramStats::default(),
@@ -517,13 +552,14 @@ impl PortraitApp {
             thumb_loading: HashSet::new(),
             thumb_req_tx,
             thumb_res_rx,
-            import_rx: None,
+            import_task: None,
+            library_rx: None,
             export_rx: None,
+            saving_copy: false,
             cull_rx: None,
             probe_rx: None,
             models_rx: None,
             task_progress: Arc::new(Mutex::new((0, 0))),
-            import_cancel: None,
             export_cancel: None,
             cull_cancel: None,
             toast: None,
@@ -533,10 +569,13 @@ impl PortraitApp {
             draft_key_input: String::new(),
             has_saved_key,
             fetched_models: Vec::new(),
+            manual_model: false,
+            model_fetch_at: None,
             settings_status: (String::new(), false),
             max_turns,
             custom_skill,
             taste_profile,
+            series:None,active_person:0,
             onnx_status,
             show_export: false,
             export_format: "JPEG".into(),
@@ -549,6 +588,7 @@ impl PortraitApp {
             export_watermark_opacity: 0.45,
             reference_path: None,
             reference_thumb: None,
+            candidate_photo: None,
             ai_candidates: Vec::new(),
             ai_active_candidate: None,
             last_ai_baseline: None,
@@ -556,7 +596,8 @@ impl PortraitApp {
             workspace_mode: false,
             consented_scopes: HashSet::new(),
             pending_consent_prompt: None,
-            chat_log: Vec::new(),
+            session: Session::new(None),
+            browser: Default::default(),
             ai_step_log: Vec::new(),
             ai_steps_expanded: false,
             ai_progress: None,
@@ -622,12 +663,25 @@ impl PortraitApp {
     }
 
     pub fn refresh_catalog(&mut self) {
-        self.photos = self.catalog.list_photos().unwrap_or_default();
-        self.folders = self.catalog.list_folders().unwrap_or_default();
+        self.library_rx = None;
+        if let Ok(photos) = self.catalog.library_items() {
+            self.apply_library(photos);
+        }
+    }
+
+    fn apply_library(&mut self, photos: Vec<Arc<LibraryItem>>) {
+        self.visible_cache = None;
+        self.photos = photos;
+        self.folders = Catalog::summarize_folders(&self.photos);
+        self.picked_count = self.photos.iter().filter(|p| p.flag > 0).count();
+        self.edited_count = self.folders.iter().map(|f| f.edited).sum();
         self.luts = self.catalog.list_luts();
         self.presets = self.catalog.list_presets();
         if let Some(id) = self.active_id {
             if let Ok(row) = self.catalog.get_photo(id) {
+                if self.active_photo.as_ref().is_some_and(|p| p.id == id && p.hash != row.hash) {
+                    self.deactivate_decoder();
+                }
                 if !self.draft_dirty {
                     self.draft = row.recipe.clone();
                 }
@@ -693,9 +747,25 @@ impl PortraitApp {
         }
     }
 
-    pub fn visible_photos(&self) -> Vec<&PhotoRecord> {
-        let q = self.search_query.trim().to_lowercase();
-        let mut list: Vec<&PhotoRecord> = self
+    fn visible_photos(&mut self) -> LibraryRows {
+        let key = LibraryFilter {
+            folder: self.folder_filter.clone(),
+            query: self.search_query.trim().to_lowercase(),
+            semantic: self.semantic_search,
+            stars: self.star_filter,
+            flag: self.flag_filter,
+            color: self.color_filter.clone(),
+            state: self.state_filter.clone(),
+            sort: self.lib_sort,
+            desc: self.lib_sort_desc,
+        };
+        if let Some((cached, rows)) = &self.visible_cache {
+            if *cached == key {
+                return rows.clone();
+            }
+        }
+        let q = key.query.as_str();
+        let mut list: Vec<Arc<LibraryItem>> = self
             .photos
             .iter()
             .filter(|p| {
@@ -724,55 +794,60 @@ impl PortraitApp {
                 }
                 if !q.is_empty() {
                     if self.semantic_search {
-                        let sc = score_semantic_query(&q, &p.embed, &p.name, &p.tags, &p.scene);
+                        let sc = score_semantic_query(q, &p.embed, &p.name, &p.tags, &p.scene);
                         if sc < 0.25 {
                             return false;
                         }
-                    } else if !p.name.to_lowercase().contains(&q)
-                        && !p.tags.to_lowercase().contains(&q)
-                        && !p.copy_name.to_lowercase().contains(&q)
+                    } else if !p.name.to_lowercase().contains(q)
+                        && !p.tags.to_lowercase().contains(q)
+                        && !p.copy_name.to_lowercase().contains(q)
                     {
                         return false;
                     }
                 }
                 true
             })
+            .cloned()
             .collect();
         if !q.is_empty() && self.semantic_search {
             list.sort_by(|a, b| {
-                let sa = score_semantic_query(&q, &a.embed, &a.name, &a.tags, &a.scene);
-                let sb = score_semantic_query(&q, &b.embed, &b.name, &b.tags, &b.scene);
+                let sa = score_semantic_query(q, &a.embed, &a.name, &a.tags, &a.scene);
+                let sb = score_semantic_query(q, &b.embed, &b.name, &b.tags, &b.scene);
                 sb.total_cmp(&sa)
             });
-            return list;
+        } else if self.lib_sort == LibrarySort::Name {
+            list.sort_by_cached_key(|p| (p.name.to_lowercase(), p.id));
+            if self.lib_sort_desc { list.reverse(); }
+        } else {
+            list.sort_by(|a, b| {
+                let ord = match self.lib_sort {
+                    LibrarySort::Name => unreachable!(),
+                    LibrarySort::Time => a.mtime.cmp(&b.mtime).then_with(|| a.id.cmp(&b.id)),
+                    LibrarySort::Stars => a
+                        .stars
+                        .cmp(&b.stars)
+                        .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+                    LibrarySort::Edited => (a.rev > 0)
+                        .cmp(&(b.rev > 0))
+                        .then_with(|| a.rev.cmp(&b.rev))
+                        .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+                };
+                if self.lib_sort_desc {
+                    ord.reverse()
+                } else {
+                    ord
+                }
+            });
         }
-        list.sort_by(|a, b| {
-            let ord = match self.lib_sort {
-                LibrarySort::Name => a
-                    .name
-                    .to_lowercase()
-                    .cmp(&b.name.to_lowercase())
-                    .then_with(|| a.id.cmp(&b.id)),
-                LibrarySort::Time => a.mtime.cmp(&b.mtime).then_with(|| a.id.cmp(&b.id)),
-                LibrarySort::Stars => a
-                    .stars
-                    .cmp(&b.stars)
-                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
-                LibrarySort::Edited => (a.rev > 0)
-                    .cmp(&(b.rev > 0))
-                    .then_with(|| a.rev.cmp(&b.rev))
-                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
-            };
-            if self.lib_sort_desc {
-                ord.reverse()
-            } else {
-                ord
-            }
-        });
-        list
+        let rows = Arc::new(list);
+        self.visible_cache = Some((key, rows.clone()));
+        rows
     }
 
     pub fn enter_crop_mode(&mut self) {
+        self.develop.view_turn=0;
+        self.develop.crop_turn=0;
+        self.develop.crop_angle=self.draft.geometry.rotate;
         self.crop_draft = self.draft.geometry.crop.unwrap_or([0.0, 0.0, 1.0, 1.0]);
         self.crop_aspect = None;
         self.crop_drag = None;
@@ -781,7 +856,7 @@ impl PortraitApp {
         self.canvas_tool = CanvasTool::Crop;
     }
 
-    pub fn apply_crop_draft(&mut self, ctx: &egui::Context) {
+    pub fn apply_crop_draft(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         let locked = self
             .active_photo
             .as_ref()
@@ -793,11 +868,18 @@ impl PortraitApp {
         }
         let c = self.crop_draft;
         let is_full = c[0] <= 0.002 && c[1] <= 0.002 && c[2] >= 0.996 && c[3] >= 0.996;
-        self.draft.geometry.crop = if is_full { None } else { Some(c) };
-        self.draft_dirty = true;
-        self.hist_dirty = true;
-        self.commit_draft_if_dirty("画布自由裁切");
         self.canvas_tool = CanvasTool::Pan;
+        let original=self.draft.clone();
+        develop::rotate_recipe(&mut self.draft,self.develop.crop_turn);
+        self.draft.geometry.rotate=self.develop.crop_angle;
+        self.draft.geometry.crop = if is_full { None } else { Some(c) };
+        if self.draft != original {
+            self.ai_roi=None;
+            self.draft_dirty=true;
+            self.hist_dirty=true;
+            self.commit_draft_if_dirty_with_frame("裁切、旋转与拉直",Some(frame));
+            if self.develop.crop_turn!=0 {self.reupload_inpainted_async(frame);}
+        }
         self.crop_drag = None;
     }
 
@@ -902,6 +984,15 @@ impl PortraitApp {
         );
     }
 
+    fn deactivate_decoder(&mut self) {
+        self.decode_seq = self.decode_seq.wrapping_add(1);
+        self.decode_rx = None;
+        self.fast_raw_rx = None;
+        self.active_decoded = None;
+        self.active_decode_error = None;
+        self.decoding = false;
+    }
+
     pub fn open_photo(&mut self, id: i64, frame: &eframe::Frame, enter_develop: bool) {
         self.commit_draft_if_dirty_with_frame("手动调整", Some(frame));
         if self.active_id != Some(id) {
@@ -910,6 +1001,10 @@ impl PortraitApp {
         let Ok(row) = self.catalog.get_photo(id) else {
             return;
         };
+        self.develop.view_turn=0;
+        self.develop.requested_maps=0;
+        self.develop.locate=true;
+        self.active_person=0;
         self.active_id = Some(id);
         self.draft = row.recipe.clone();
         self.draft_dirty = false;
@@ -941,9 +1036,11 @@ impl PortraitApp {
         self.inpaint_rx = None;
         self.refresh_undo_cache();
 
-        if enter_develop {
-            self.view = ViewMode::Develop;
+        if !enter_develop {
+            self.deactivate_decoder();
+            return;
         }
+        self.view = ViewMode::Develop;
         self.sync_active_lut(frame);
 
         if let Some(pos) = self.decode_lru.iter().position(|(pid, _)| *pid == id) {
@@ -988,7 +1085,11 @@ impl PortraitApp {
         }
 
         std::thread::spawn(move || {
-            let res = decode_photo(&path, Some(2560)).map_err(|e| e.to_string());
+            let res = std::panic::catch_unwind(|| {
+                decode_photo(&path, Some(2560)).map(|decoded| (decoded, read_exif(&path)))
+            })
+            .map_err(|_| "解码器异常，请检查原片完整性".to_owned())
+            .and_then(|result| result.map_err(|e| e.to_string()));
             let _ = tx.send((seq, id, res));
         });
     }
@@ -1011,7 +1112,21 @@ impl PortraitApp {
         }
     }
 
-    /// Non-blocking inpaint & vision-map pipeline: runs heavy ONNX inference and pyramid inpainting off the UI thread!
+    fn clear_ai_preview(&mut self, frame: &eframe::Frame) {
+        if let Some((id, recipe)) = self.ai_preview_overlay.take() {
+            if self.active_id == Some(id) && self.draft.stack != recipe.stack {
+                self.reupload_inpainted_async(frame);
+            }
+        }
+    }
+
+    fn preview_models(&self)->OnnxPackStatus {
+        let current=self.ai_preview_overlay.as_ref().filter(|(id,_)|Some(*id)==self.active_id)
+            .map(|(_,r)|r).unwrap_or(&self.draft);
+        self.onnx_status.for_edit(current,self.develop.portrait_open && self.show_inspector && self.tab==InspectorTab::Adjust)
+    }
+
+    /// Run ONNX inference, multi-frame fusion and inpainting off the UI thread.
     pub fn reupload_inpainted_async(&mut self, frame: &eframe::Frame) {
         let (Some(pid), Some(base)) = (self.active_id, self.active_decoded.clone()) else {
             return;
@@ -1019,9 +1134,12 @@ impl PortraitApp {
         let turn = self.draft.geometry.turn;
         let flip_h = self.draft.geometry.flip_h;
         let flip_v = self.draft.geometry.flip_v;
-        let has_onnx_vision = self.onnx_status.runtime_dll_found
-            && (self.onnx_status.depth_model || self.onnx_status.seg_model);
-        if self.draft.inpaint_strokes.is_empty() && !has_onnx_vision {
+        if let Some(old)=self.vision_cancel.take(){old.store(true,Ordering::Relaxed);}
+        let plan=self.ai_preview_overlay.as_ref().filter(|(id,_)|*id==pid).map(|(_,r)|r).unwrap_or(&self.draft).stack.clone();
+        let onnx=self.preview_models();
+        self.develop.requested_maps=onnx.map_bits();
+        let has_onnx_vision = self.develop.requested_maps!=0;
+        if self.draft.inpaint_strokes.is_empty() && !has_onnx_vision && plan.is_none() {
             let vm = compute_vision_maps_oriented(&base, None, turn, flip_h, flip_v);
             self.upload_active_with_vision(frame, pid, &base, Some(&vm));
             self.inpaint_busy = false;
@@ -1036,18 +1154,24 @@ impl PortraitApp {
         self.inpaint_seq = self.inpaint_seq.wrapping_add(1);
         let seq = self.inpaint_seq;
         let strokes = self.draft.inpaint_strokes.clone();
-        let onnx = self.onnx_status.clone();
         let (tx, rx) = mpsc::channel();
         self.inpaint_rx = Some(rx);
         self.inpaint_busy = true;
-        std::thread::spawn(move || {
-            let img = if strokes.is_empty() {
-                base
-            } else {
-                apply_inpaint_regions_with_onnx(&base, &strokes, Some(&onnx))
+        let root=self.catalog.root_dir.clone();
+        let cancel=Arc::new(AtomicBool::new(false));
+        self.vision_cancel=Some(cancel.clone());
+        std::thread::spawn(move||{
+            let run=||->anyhow::Result<_>{
+                let src=if let Some(p)=plan {
+                    let db=Catalog::open(root)?;
+                    crate::stack::decode(&db,&db.get_photo(pid)?,Some(&p),Some(2560),&cancel)?
+                }else{base};
+                let img=if strokes.is_empty(){src}else{apply_inpaint_regions_with_onnx(&src,&strokes,Some(&onnx))};
+                if cancel.load(Ordering::Relaxed){anyhow::bail!("已取消");}
+                let vm=compute_vision_maps_oriented(&img,Some(&onnx),turn,flip_h,flip_v);
+                Ok((img,vm))
             };
-            let vm = compute_vision_maps_oriented(&img, Some(&onnx), turn, flip_h, flip_v);
-            let _ = tx.send((seq, pid, img, vm));
+            let _=tx.send((seq,pid,run().map_err(|e|e.to_string())));
         });
     }
 
@@ -1143,7 +1267,7 @@ impl PortraitApp {
                             let th = ((eh as f32 * sc).round() as u32).max(1);
                             if let Ok(rgba) = gpu.render_histogram_active(&saved.recipe, tw, th) {
                                 if let Ok(jpg) = encode_jpeg_bytes(&rgba, tw, th, 84) {
-                                    self.catalog.save_edited_thumb(saved.id, saved.rev, &jpg);
+                                    self.catalog.save_edited_thumb(&saved, &jpg);
                                 }
                             }
                         }
@@ -1353,7 +1477,9 @@ impl PortraitApp {
         self.cull_cancel = Some(cancel.clone());
         let progress = self.task_progress.clone();
         let root = self.catalog.root_dir.clone();
-        let onnx = self.onnx_status.clone();
+        let mut onnx = self.onnx_status.clone();
+        onnx.clothes=false;
+        onnx.depth_model=false;
         let (tx, rx) = mpsc::channel();
         self.cull_rx = Some(rx);
         std::thread::spawn(move || {
@@ -1464,7 +1590,7 @@ impl PortraitApp {
             }
             self.draft_dirty = false;
             self.ai_preview_overlay = None;
-            self.active_decoded = None;
+            self.deactivate_decoder();
             self.refresh_undo_cache();
         } else {
             self.open_photo(next_id, frame, self.view == ViewMode::Develop);
@@ -1500,49 +1626,109 @@ impl PortraitApp {
     }
 
     pub fn start_import(&mut self, paths: Vec<PathBuf>) {
-        if self.import_rx.is_some() || paths.is_empty() {
-            return;
+        if self.import_task.is_none() && !paths.is_empty() {
+            self.import_task = Some(ImportTask::start(self.catalog.root_dir.clone(), paths));
         }
-        let total = paths.len();
-        if let Ok(mut pg) = self.task_progress.lock() {
-            *pg = (0, total);
-        }
-        let cancel = Arc::new(AtomicBool::new(false));
-        self.import_cancel = Some(cancel.clone());
-        let progress = self.task_progress.clone();
-        let root = self.catalog.root_dir.clone();
-        let (tx, rx) = mpsc::channel();
-        self.import_rx = Some(rx);
-        std::thread::spawn(move || {
-            let res = (|| -> anyhow::Result<(usize, usize)> {
-                let cat = Catalog::open(root)?;
-                let mut total_add = 0;
-                let mut total_fail = 0;
-                for (i, p) in paths.into_iter().enumerate() {
-                    if cancel.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let (a, f) = cat.import_path(&p)?;
-                    total_add += a;
-                    total_fail += f;
-                    if let Ok(mut pg) = progress.lock() {
-                        pg.0 = i + 1;
-                    }
-                }
-                Ok((total_add, total_fail))
-            })()
-            .map_err(|e| e.to_string());
-            let _ = tx.send(res);
-        });
     }
 
-    pub fn start_export(&mut self, dest_dir: PathBuf) {
+    fn poll_import(&mut self, ctx: &egui::Context) {
+        if let Some(task) = &self.import_task {
+            let result = match task.result.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => Err("索引线程意外退出".into()),
+                Ok(result) => result,
+            };
+            let changed = task.progress.indexed.load(Ordering::Acquire) > 0;
+            self.import_task = None;
+            match result {
+                Ok(r) if r.cancelled => self.notify(ctx, format!("已取消导入，已保留 {} 条索引", r.indexed)),
+                Ok(r) => self.notify(ctx, format!(
+                    "索引完成 · 新增或更新 {} 张，未变化 {} 张，失败 {} 张",
+                    r.indexed, r.skipped, r.failed
+                )),
+                Err(e) => self.notify(ctx, format!("索引失败 · {e}")),
+            }
+            self.failed_thumbs.clear();
+            self.compare_hires_failed.clear();
+            if changed {
+                // Fetch large result sets off the UI thread after reporting cancellation.
+                self.decode_lru.clear();
+                self.compare_hires.clear();
+                self.compare_hires_order.clear();
+                let root = self.catalog.root_dir.clone();
+                let (tx, rx) = mpsc::channel();
+                self.library_rx = Some(rx);
+                std::thread::spawn(move || {
+                    let _ = tx.send(Catalog::read_library(&root));
+                });
+            }
+        }
+        if let Some(rx) = &self.library_rx {
+            let rows = match rx.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => Err(anyhow::anyhow!("读取线程意外退出")),
+                Ok(rows) => rows,
+            };
+            self.library_rx = None;
+            match rows {
+                Ok(photos) => {
+                    if self.active_id.is_none() {
+                        if let Some(first) = photos.first() {
+                            self.active_id = Some(first.id);
+                            self.last_clicked_id = Some(first.id);
+                            self.selected_ids.insert(first.id);
+                        }
+                    }
+                    self.apply_library(photos);
+                }
+                Err(e) => self.notify(ctx, format!("读取图库失败 · {e}")),
+            }
+        }
+    }
+
+    fn save_copy(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        if self.export_rx.is_some() || self.decoding || self.active_decoded.is_none() {
+            return;
+        }
+        let Some(photo) = self.active_photo.as_ref() else { return };
+        let Some(folder) = photo.disk_path().parent() else { return };
+        let stem = photo.disk_path().file_stem().unwrap_or_default().to_string_lossy();
+        let suggested = unique_export_path(folder, &format!("{stem}_edited"), "jpg");
+        let Some(mut path) = rfd::FileDialog::new()
+            .set_title("保存当前照片的 JPEG 副本")
+            .set_directory(folder)
+            .set_file_name(suggested.file_name().unwrap_or_default().to_string_lossy())
+            .add_filter("JPEG", &["jpg", "jpeg"])
+            .save_file()
+        else { return };
+        let ext = path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
+        if !matches!(ext.as_str(), "jpg" | "jpeg") {
+            path.as_mut_os_string().push(".jpg");
+        }
+        if path.exists() {
+            self.notify(ctx, "文件已存在，请选择其他名称。原文件未改动。");
+            return;
+        }
+        if let Some(dir) = path.parent() {
+            let id = photo.id;
+            self.commit_draft_if_dirty_with_frame("手动调整", Some(frame));
+            self.start_export(ctx, dir.to_owned(), Some((id, path)));
+        }
+    }
+
+    fn start_export(&mut self, ctx: &egui::Context, dest_dir: PathBuf, copy: Option<(i64, PathBuf)>) {
         if self.export_rx.is_some() {
             return;
         }
         self.commit_draft_if_dirty("手动调整");
+        if self.draft_dirty {
+            self.notify(ctx, "编辑参数未能写入图库，已停止导出，请检查磁盘或照片版本。");
+            return;
+        }
         self.settle_taste_profile(false);
-        let target_ids: Vec<i64> = if self.export_all_visible {
+        let target_ids: Vec<i64> = if let Some((id, _)) = copy.as_ref() {
+            vec![*id]
+        } else if self.export_all_visible {
             self.visible_photos().iter().map(|p| p.id).collect()
         } else if !self.selected_ids.is_empty() {
             self.selected_ids.iter().copied().collect()
@@ -1564,14 +1750,16 @@ impl PortraitApp {
         let root = self.catalog.root_dir.clone();
         let shared_gpu = self.shared_gpu.clone();
         let onnx = self.onnx_status.clone();
-        let format = self.export_format.clone();
-        let quality = self.export_quality;
-        let max_edge = self.export_max_edge;
+        let (format, quality, max_edge, watermark) = if copy.is_some() {
+            ("JPEG".to_owned(), 95, 0, String::new())
+        } else {
+            (self.export_format.clone(), self.export_quality, self.export_max_edge, self.export_watermark.clone())
+        };
         let prefix = self.export_prefix.trim().to_string();
         let keep_exif = self.export_keep_exif;
-        let watermark = self.export_watermark.clone();
         let wm_opacity = self.export_watermark_opacity;
         let (tx, rx) = mpsc::channel();
+        self.saving_copy = copy.is_some();
         self.export_rx = Some(rx);
         std::thread::spawn(move || {
             let res = (|| -> anyhow::Result<(usize, usize, PathBuf)> {
@@ -1591,15 +1779,18 @@ impl PortraitApp {
                     if cancel.load(Ordering::Relaxed) {
                         break;
                     }
-                    let Ok(photo) = cat.get_photo(id) else {
-                        fail += 1;
-                        continue;
+                    let result = cat.get_photo(id).and_then(|photo| {
+                        crate::stack::decode(&cat,&photo,photo.recipe.stack.as_ref(),None,&cancel).map(|image| (photo, image))
+                    });
+                    let (photo, decoded) = match result {
+                        Ok(pair) => pair,
+                        Err(e) if copy.is_some() => return Err(e),
+                        Err(_) => {
+                            fail += 1;
+                            continue;
+                        }
                     };
                     let disk_p = photo.disk_path().to_path_buf();
-                    let Ok(decoded) = decode_photo(&disk_p, None) else {
-                        fail += 1;
-                        continue;
-                    };
                     let source_exif = if keep_exif {
                         extract_raw_exif(&disk_p)
                     } else {
@@ -1633,7 +1824,10 @@ impl PortraitApp {
                     } else {
                         format!("{prefix}{base_stem}")
                     };
-                    let dest = unique_export_path(&dest_dir, &full_stem, ext);
+                    let dest = match &copy {
+                        Some((_, path)) => path.clone(),
+                        None => unique_export_path(&dest_dir, &full_stem, ext),
+                    };
 
                     let exp_res = if highbit {
                         gpu.res
@@ -1693,10 +1887,10 @@ impl PortraitApp {
                                 )
                             })
                     };
-                    if exp_res.is_ok() {
-                        ok += 1;
-                    } else {
-                        fail += 1;
+                    match exp_res {
+                        Ok(()) => ok += 1,
+                        Err(e) if copy.is_some() => return Err(e),
+                        Err(_) => fail += 1,
                     }
                     if let Ok(mut pg) = progress.lock() {
                         pg.0 = i + 1;
@@ -1815,18 +2009,16 @@ impl PortraitApp {
         };
         self.commit_draft_if_dirty("手动调整");
 
-        let prior_chat: Vec<(String, String)> = self
-            .chat_log
-            .iter()
-            .filter(|e| e.kind == "user" || e.kind == "assistant")
-            .map(|e| (e.kind.clone(), e.text.clone()))
-            .collect();
-        self.chat_log.push(ChatEntry {
+        if !self.sync_session(ctx) { return; }
+        let prior_chat = self.session.context();
+        self.session.entries.push(ChatEntry {
             kind: "user".into(),
             text: prompt.clone(),
             diff: Vec::new(),
             photo_id: None,
         });
+        self.ai_candidates.clear();
+        self.ai_active_candidate = None;
         self.chat_input.clear();
         self.streaming_buf.clear();
         self.ai_step_log.clear();
@@ -1846,6 +2038,7 @@ impl PortraitApp {
             cfg: self.provider_cfg.clone(),
             api_key: key,
             start_photo_id: pid,
+            selected_ids:self.selection_for_series(),
             user_prompt: prompt,
             reference_path: self.reference_path.clone(),
             roi_hint: if self.ai_roi_archived { None } else { self.ai_roi },
@@ -1862,6 +2055,8 @@ impl PortraitApp {
     }
 
     pub fn poll_background(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        self.poll_download(ctx,frame);
+        self.poll_series(ctx,frame);
         // 1. Drain async thumbnails
         for _ in 0..8 {
             match self.thumb_res_rx.try_recv() {
@@ -1909,6 +2104,7 @@ impl PortraitApp {
                 }
                 Ok((pid, None)) => {
                     self.compare_hires_loading.remove(&pid);
+                    self.compare_hires_failed.insert(pid);
                 }
                 Err(_) => break,
             }
@@ -1916,12 +2112,17 @@ impl PortraitApp {
 
         // 1c. Poll async background inpaint + vision maps
         if let Some(rx) = &self.inpaint_rx {
-            if let Ok((seq, pid, img, vm)) = rx.try_recv() {
-                self.inpaint_rx = None;
-                self.inpaint_busy = false;
-                if seq == self.inpaint_seq && self.active_id == Some(pid) {
-                    self.upload_active_with_vision(frame, pid, &img, Some(&vm));
-                    self.hist_dirty = true;
+            let result=match rx.try_recv(){
+                Ok((seq,id,r)) if seq==self.inpaint_seq && Some(id)==self.active_id=>Some(r),
+                Err(mpsc::TryRecvError::Disconnected)=>Some(Err("模型推理线程已退出".to_owned())),
+                _=>None,
+            };
+            if let Some(result)=result{
+                self.inpaint_rx=None;
+                self.inpaint_busy=false;
+                match result{
+                    Ok((img,vm))=>{if let Some(pid)=self.active_id{self.upload_active_with_vision(frame,pid,&img,Some(&vm));self.hist_dirty=true;}}
+                    Err(e)=>self.notify(ctx,e),
                 }
             }
         }
@@ -1956,7 +2157,16 @@ impl PortraitApp {
                     self.fast_raw_rx = None;
                     self.decoding = false;
                     match res {
-                        Ok(decoded) => {
+                        Ok((decoded, meta)) => {
+                            if let Some(row) = self.active_photo.as_mut() {
+                                row.width = decoded.orig_width;
+                                row.height = decoded.orig_height;
+                                row.meta = meta;
+                                let _ = self.catalog.record_decode(
+                                    row.parent_id.unwrap_or(row.id), &row.hash,
+                                    row.width, row.height, &row.meta,
+                                );
+                            }
                             self.decode_lru.retain(|(id, _)| *id != pid);
                             self.decode_lru.push_front((pid, decoded.clone()));
                             while self.decode_lru.len() > 4 {
@@ -1994,45 +2204,32 @@ impl PortraitApp {
                 }
             }
         }
-        if let Some(rx) = &self.import_rx {
-            if let Ok(res) = rx.try_recv() {
-                self.import_rx = None;
-                self.import_cancel = None;
-                match res {
-                    Ok((add, fail)) => {
-                        self.refresh_catalog();
-                        if self.active_id.is_none() {
-                            if let Some(first) = self.photos.first().map(|p| p.id) {
-                                self.open_photo(first, frame, false);
-                            }
-                        }
-                        self.notify(
-                            ctx,
-                            if fail == 0 {
-                                format!("导入完成：新增 {add} 张照片")
-                            } else {
-                                format!("导入完成：新增 {add} 张，跳过 {fail} 张")
-                            },
-                        );
-                    }
-                    Err(e) => self.notify(ctx, format!("导入失败: {e}")),
-                }
-            }
-        }
+        self.poll_import(ctx);
         if let Some(rx) = &self.export_rx {
-            if let Ok(res) = rx.try_recv() {
+            let result = match rx.try_recv() {
+                Ok(res) => Some(res),
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err("处理线程意外退出".into())),
+                Err(mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(res) = result {
                 self.export_rx = None;
                 self.export_cancel = None;
+                let saving = std::mem::take(&mut self.saving_copy);
                 match res {
                     Ok((ok, fail, dir)) => {
-                        let msg = if fail == 0 {
+                        let msg = if saving && ok == 1 {
+                            "JPEG 副本已保存".to_owned()
+                        } else if saving {
+                            "已取消保存副本".to_owned()
+                        } else if fail == 0 {
                             format!("导出完成：成功 {ok} 张")
                         } else {
                             format!("导出完成：成功 {ok} 张，失败 {fail} 张")
                         };
                         self.notify_with_dir(ctx, msg, dir);
                     }
-                    Err(e) => self.notify(ctx, format!("导出失败: {e}")),
+                    Err(e) if saving => self.notify(ctx, format!("保存副本失败 · {e}")),
+                    Err(e) => self.notify(ctx, format!("导出失败 · {e}")),
                 }
             }
         }
@@ -2045,16 +2242,32 @@ impl PortraitApp {
                 };
             }
         }
+        if self.show_settings && self.model_fetch_at.is_some_and(|when| std::time::Instant::now() >= when) {
+            self.fetch_models(false);
+        }
         if let Some(rx) = &self.models_rx {
-            if let Ok(res) = rx.try_recv() {
+            let result = match rx.try_recv() {
+                Ok(res) => Some(res),
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err("请求中断".into())),
+                Err(mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(result) = result {
                 self.models_rx = None;
-                match res {
-                    Ok(list) => {
-                        self.settings_status =
-                            (format!("已获取 {} 个可用模型", list.len()), false);
+                match result {
+                    Ok(list) if !list.is_empty() => {
+                        if self.draft_cfg.model.trim().is_empty() ||
+                            (!list.contains(&self.draft_cfg.model) &&
+                            self.provider_cfg.url != self.draft_cfg.url.trim().trim_end_matches('/') &&
+                            !self.manual_model) {
+                            self.draft_cfg.model = list[0].clone();
+                        }
                         self.fetched_models = list;
+                        if self.probe_rx.is_none() {
+                            self.settings_status = (format!("已获取 {} 个模型，可在模型下拉框中选择",self.fetched_models.len()),false);
+                        }
                     }
-                    Err(e) => self.settings_status = (format!("拉取模型失败: {e}"), true),
+                    Ok(_) => self.settings_status = ("服务未返回可用模型，可手动输入模型 ID".into(),true),
+                    Err(e) => self.settings_status = (format!("模型列表不可用，可手动输入 · {e}"),true),
                 }
             }
         }
@@ -2089,7 +2302,7 @@ impl PortraitApp {
                 }
                 HarnessEvent::Assistant(text) => {
                     self.streaming_buf.clear();
-                    self.chat_log.push(ChatEntry {
+                    self.session.entries.push(ChatEntry {
                         kind: "assistant".into(),
                         text,
                         diff: Vec::new(),
@@ -2098,13 +2311,16 @@ impl PortraitApp {
                 }
                 HarnessEvent::Preview { photo_id, recipe } => {
                     // Isolated preview overlay: never overwrites user self.draft or hijacks navigation!
+                    let change_source=self.ai_preview_overlay.as_ref().filter(|(id,_)|*id==photo_id).map(|(_,r)|&r.stack).unwrap_or(&self.draft.stack)!=&recipe.stack;
                     self.ai_preview_overlay = Some((photo_id, recipe));
+                    if change_source && self.active_id==Some(photo_id) {self.reupload_inpainted_async(frame);}
                     if self.active_id == Some(photo_id) && !self.draft_dirty {
                         self.hist_dirty = true;
                         self.sync_active_lut(frame);
                     }
                 }
-                HarnessEvent::Candidates(cands) => {
+                HarnessEvent::Candidates(pid, cands) => {
+                    self.candidate_photo = Some(pid);
                     self.ai_candidates = cands;
                     self.ai_active_candidate = None;
                 }
@@ -2127,7 +2343,7 @@ impl PortraitApp {
                     self.last_batch_id = Some(batch_id);
                     self.refresh_catalog();
                     if !diff.is_empty() {
-                        self.chat_log.push(ChatEntry {
+                        self.session.entries.push(ChatEntry {
                             kind: "commit".into(),
                             text: photo_name,
                             diff,
@@ -2149,7 +2365,7 @@ impl PortraitApp {
                     }
                 }
                 HarnessEvent::Aborted => {
-                    self.ai_preview_overlay = None;
+                    self.clear_ai_preview(frame);
                     self.streaming_buf.clear();
                     self.ai_step_log.push("任务已停止（未提交草稿已丢弃）".into());
                     self.ai_rx = None;
@@ -2162,9 +2378,9 @@ impl PortraitApp {
                     self.refresh_catalog();
                 }
                 HarnessEvent::Error(e) => {
-                    self.ai_preview_overlay = None;
+                    self.clear_ai_preview(frame);
                     self.streaming_buf.clear();
-                    self.chat_log.push(ChatEntry {
+                    self.session.entries.push(ChatEntry {
                         kind: "error".into(),
                         text: e,
                         diff: Vec::new(),
@@ -2184,7 +2400,7 @@ impl PortraitApp {
                     committed_count,
                     tokens,
                 } => {
-                    self.ai_preview_overlay = None;
+                    self.clear_ai_preview(frame);
                     self.streaming_buf.clear();
                     if committed_count > 0 {
                         self.last_batch_id = Some(batch_id);
@@ -2212,7 +2428,7 @@ impl PortraitApp {
             }
         }
         if disconnected {
-            self.ai_preview_overlay = None;
+            self.clear_ai_preview(frame);
             self.streaming_buf.clear();
             self.ai_rx = None;
             self.ai_stop = None;
@@ -2223,77 +2439,73 @@ impl PortraitApp {
             self.sync_active_lut(frame);
             self.refresh_catalog();
         }
-        if self.ai_rx.is_some()
-            || self.import_rx.is_some()
-            || self.export_rx.is_some()
-            || self.cull_rx.is_some()
-            || self.probe_rx.is_some()
-            || self.models_rx.is_some()
-            || self.decoding
-            || self.inpaint_busy
-            || !self.thumb_loading.is_empty()
-            || !self.compare_hires_loading.is_empty()
-        {
-            ctx.request_repaint_after(std::time::Duration::from_millis(35));
-        }
     }
 
-    pub fn get_or_queue_thumb_for(&mut self, photo: &PhotoRecord) -> Option<&TextureHandle> {
+    pub fn get_or_queue_thumb_for(&mut self, photo: &Arc<LibraryItem>) -> Option<&TextureHandle> {
         let key = photo.thumb_key();
         if self.thumbs.contains_key(&key) {
             return self.thumbs.get(&key);
         }
-        let path = self.catalog.thumb_file_for(photo);
-        if !self.failed_thumbs.contains(&key) && !self.thumb_loading.contains(&key) {
-            self.thumb_loading.insert(key.clone());
-            let _ = self.thumb_req_tx.send((key, path));
+        if !self.failed_thumbs.contains(&key) && !self.thumb_loading.contains(&key)
+            && self.thumb_req_tx.try_send(photo.clone()).is_ok()
+        {
+            self.thumb_loading.insert(key);
         }
         self.thumbs.get(&photo.hash)
     }
 
-    pub fn get_or_queue_compare_hires(&mut self, photo: &PhotoRecord) -> Option<&TextureHandle> {
+    pub fn get_or_queue_compare_hires(&mut self, photo: &LibraryItem) -> Option<&TextureHandle> {
         if self.compare_hires.contains_key(&photo.id) {
             return self.compare_hires.get(&photo.id);
         }
-        if !self.compare_hires_loading.contains(&photo.id) {
+        if !self.compare_hires_loading.contains(&photo.id)
+            && !self.compare_hires_failed.contains(&photo.id)
+            && self.compare_hires_req_tx.try_send((photo.id, photo.disk_path().to_owned())).is_ok()
+        {
             self.compare_hires_loading.insert(photo.id);
-            let _ = self
-                .compare_hires_req_tx
-                .send((photo.id, photo.disk_path().to_path_buf()));
         }
         None
     }
 
-    pub fn run_auto_develop(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
-        self.update_histogram(ctx, frame, true);
-        let (delta_ev, delta_temp, delta_tint) = auto_develop_suggestion(&self.histogram);
-        let locks = self
-            .active_photo
-            .as_ref()
-            .map(|p| p.locks.clone())
-            .unwrap_or_default();
-        if !locks.iter().any(|l| l == "tone") {
-            self.draft.tone.exposure = (self.draft.tone.exposure + delta_ev).clamp(-5.0, 5.0);
-        }
-        if !locks.iter().any(|l| l == "whiteBalance") {
-            self.draft.wb.temp = (self.draft.wb.temp + delta_temp).clamp(2000.0, 12000.0);
-            self.draft.wb.tint = (self.draft.wb.tint + delta_tint).clamp(-150.0, 150.0);
-        }
-        self.draft_dirty = true;
-        self.last_ai_baseline = None;
-        self.hist_dirty = true;
-        self.commit_draft_if_dirty_with_frame("自动显影", Some(frame));
-        self.notify(
-            ctx,
-            format!("自动显影 · EV {delta_ev:+.2} · {:.0}K", self.draft.wb.temp),
-        );
-    }
-
     pub fn open_settings(&mut self) {
+        self.local_models_tab=self.model_task.is_some();
         self.draft_cfg = self.provider_cfg.clone();
         self.draft_key_input.clear();
         self.settings_status = (String::new(), false);
         self.show_settings = true;
+        self.reset_models(true);
+    }
+
+    fn reset_models(&mut self, schedule: bool) {
+        // Dropping the receiver prevents stale results when the endpoint, key or protocol changes.
+        self.models_rx = None;
+        self.fetched_models.clear();
+        self.manual_model = false;
+        self.model_fetch_at = schedule.then(|| std::time::Instant::now() + std::time::Duration::from_millis(380));
+    }
+
+    fn fetch_models(&mut self, explicit: bool) {
+        self.model_fetch_at = None;
+        if self.models_rx.is_some() { return; }
+        let cfg = self.draft_cfg.clone();
+        let key = match self.resolve_api_key(&cfg.url, &self.draft_key_input) {
+            Ok(key) => key,
+            Err(e) => {
+                if explicit { self.settings_status = (e, true); }
+                return;
+            }
+        };
+        let (tx,rx) = mpsc::channel();
+        self.models_rx = Some(rx);
+        self.settings_status = ("正在获取模型列表…".into(),false);
+        std::thread::spawn(move || {
+            let result = tokio::runtime::Builder::new_current_thread().enable_all().build()
+                .map_err(|e| e.to_string()).and_then(|rt| rt.block_on(async {
+                    tokio::time::timeout(std::time::Duration::from_secs(15),list_models(&cfg,&key))
+                        .await.map_err(|_|"请求超时".to_string())?.map_err(|e|e.to_string())
+                }));
+            let _ = tx.send(result);
+        });
     }
 
     pub fn copy_active_recipe(&mut self, ctx: &egui::Context) {
@@ -2307,6 +2519,9 @@ impl PortraitApp {
         if let (Some(src), Some(row)) = (self.clipboard_recipe.clone(), self.active_photo.clone()) {
             let mut cand = src;
             cand.geometry = self.draft.geometry.clone();
+            cand.stack=self.draft.stack.clone();
+            cand.effects.faces=self.draft.effects.faces.clone();
+            cand.effects.skin_shift=self.draft.effects.skin_shift;
             self.draft = merge_preserving_locks(&self.draft, &cand, &row.locks);
             self.last_ai_baseline = None;
             self.draft_dirty = true;
@@ -2319,6 +2534,14 @@ impl PortraitApp {
 }
 
 impl eframe::App for PortraitApp {
+    fn on_exit(&mut self) {
+        if let Some(cancel)=&self.vision_cancel {cancel.store(true,Ordering::Release);}
+        if let Some(task)=&self.model_task {task.stop.store(true,Ordering::Release);}
+        if let Some(cancel)=&self.cull_cancel {cancel.store(true,Ordering::Release);}
+        if let Some(cancel)=&self.ai_stop {cancel.store(true,Ordering::Release);}
+        if let Some(job)=&self.series {job.cancel.store(true,Ordering::Release);}
+        crate::vision::shutdown_models();
+    }
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.poll_background(ctx, frame);
 
@@ -2333,7 +2556,7 @@ impl eframe::App for PortraitApp {
             self.start_import(dropped);
         }
 
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if !self.browser.open && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             if self.pending_consent_prompt.is_some() {
                 self.pending_consent_prompt = None;
             } else if self.show_shortcuts {
@@ -2345,6 +2568,8 @@ impl eframe::App for PortraitApp {
                 self.draft_key_input.clear();
             } else if self.show_export {
                 self.show_export = false;
+            } else if let Some(task) = &self.import_task {
+                task.progress.stop();
             } else if self.canvas_tool != CanvasTool::Pan {
                 self.canvas_tool = CanvasTool::Pan;
                 self.crop_drag = None;
@@ -2353,7 +2578,7 @@ impl eframe::App for PortraitApp {
             }
         }
 
-        let modal_open = self.show_settings
+        let modal_open = self.browser.open || self.show_settings
             || self.show_export
             || self.pending_consent_prompt.is_some()
             || self.show_shortcuts;
@@ -2365,6 +2590,9 @@ impl eframe::App for PortraitApp {
             && ctx.input(|i| i.key_down(egui::Key::Backslash));
 
         if !ctx.wants_keyboard_input() && !modal_open {
+            if self.view == ViewMode::Develop && ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::S)) {
+                self.save_copy(ctx, frame);
+            }
             let mut apply_crop_now = false;
             let mut enter_crop_now = false;
             let mut enter_brush_now = false;
@@ -2620,7 +2848,7 @@ impl eframe::App for PortraitApp {
                 self.enter_crop_mode();
             }
             if apply_crop_now {
-                self.apply_crop_draft(ctx);
+                self.apply_crop_draft(ctx,frame);
             }
             if enter_brush_now {
                 self.ensure_brush_layer();
@@ -2713,6 +2941,16 @@ impl eframe::App for PortraitApp {
                         let can_export = !self.photos.is_empty() && self.export_rx.is_none();
                         if primary_button(ui, Some(Icon::Download), "导出", can_export).clicked() {
                             self.show_export = true;
+                        }
+                        if self.view == ViewMode::Develop
+                            && ui.add_enabled_ui(
+                                can_export && self.active_decoded.is_some() && !self.decoding,
+                                |ui| ghost_button(ui, None, "保存副本", false)
+                                    .on_hover_text("保存当前照片的全尺寸 JPEG 副本，不覆盖已有文件 (Ctrl+S)")
+                                    .clicked()
+                            ).inner
+                        {
+                            self.save_copy(ctx, frame);
                         }
                         if icon_button(
                             ui,
@@ -2830,10 +3068,10 @@ impl eframe::App for PortraitApp {
                         }
 
                         // Live progress capsule with per-task cancel button
-                        let (task_label, active_cancel) = if self.import_rx.is_some() {
-                            (Some("导入"), self.import_cancel.as_ref())
-                        } else if self.export_rx.is_some() {
+                        let (task_label, active_cancel) = if self.export_rx.is_some() {
                             (Some("导出"), self.export_cancel.as_ref())
+                        } else if let Some(task)=&self.series{
+                            (Some("组照处理"),Some(&task.cancel))
                         } else if self.cull_rx.is_some() {
                             (Some("选片"), self.cull_cancel.as_ref())
                         } else {
@@ -2904,7 +3142,7 @@ impl eframe::App for PortraitApp {
                             self.view == ViewMode::Compare,
                             !self.photos.is_empty(),
                         )
-                        .on_hover_text("多图同步对比 (C)")
+                        .on_hover_text("按住 Ctrl 选择 2–4 张后同步对比 (C)")
                         .clicked()
                         {
                             self.commit_draft_if_dirty_with_frame("手动调整", Some(frame));
@@ -2917,7 +3155,7 @@ impl eframe::App for PortraitApp {
                             self.view == ViewMode::Develop,
                             self.active_id.is_some(),
                         )
-                        .on_hover_text("暗房修图 (D)")
+                        .on_hover_text("修图 (D)")
                         .clicked()
                         {
                             if let Some(id) = self.active_id {
@@ -2933,6 +3171,30 @@ impl eframe::App for PortraitApp {
             });
 
         // Main Workspace
+        if let Some(task) = &self.import_task {
+            egui::TopBottomPanel::top("import_status")
+                .exact_height(38.0)
+                .frame(egui::Frame::NONE.fill(BG_PANEL).inner_margin(Margin::symmetric(16, 0)))
+                .show(ctx, |ui| {
+                    ui.horizontal_centered(|ui| {
+                        let scanned = task.progress.scanned.load(Ordering::Relaxed);
+                        let indexed = task.progress.indexed.load(Ordering::Acquire);
+                        ui.spinner();
+                        ui.label(format!("正在建立索引 · 已扫描 {scanned} 张，新增或更新 {indexed} 张"));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if task.progress.stopped() {
+                                ui.label("正在停止…");
+                            } else if ghost_button(ui, Some(Icon::Close), "取消导入 (Esc)", false).clicked() {
+                                task.progress.stop();
+                                ctx.request_repaint();
+                            }
+                        });
+                    });
+                });
+        }
+
+        if self.view!=ViewMode::Develop || !self.show_filmstrip {self.develop.locate=true;}
+        if self.view!=ViewMode::Develop {self.develop.view_turn=0;}
         match self.view {
             ViewMode::Library => self.show_library(ctx, frame),
             ViewMode::Compare => self.show_compare_view(ctx, frame),
@@ -2946,7 +3208,12 @@ impl eframe::App for PortraitApp {
                     }
                 }
                 self.update_histogram(ctx, frame, false);
+                self.develop.portrait_open=false;
                 panels::show_develop(self, ctx, frame);
+                if !self.decoding && self.active_decoded.is_some() &&
+                    self.preview_models().map_bits() & !self.develop.requested_maps != 0 {
+                    self.reupload_inpainted_async(frame);
+                }
             }
         }
 
@@ -2966,11 +3233,37 @@ impl eframe::App for PortraitApp {
             self.show_shortcuts_modal(ctx);
         }
 
+        self.flush_session(ctx);
+        if self.browser.open {
+            self.session_browser(ctx, frame);
+        }
+
+        // Jobs may start while rendering a panel. Keep polling even after the last mouse event.
+        if self.ai_rx.is_some()
+            || self.import_task.is_some()
+            || self.library_rx.is_some()
+            || self.export_rx.is_some()
+            || self.cull_rx.is_some()
+            || self.probe_rx.is_some()
+            || self.models_rx.is_some()
+            || (self.show_settings && self.model_fetch_at.is_some())
+            || self.decoding
+            || self.series.is_some()
+            || self.model_task.is_some() || self.model_scan.is_some()
+            || self.inpaint_busy
+            || !self.thumb_loading.is_empty()
+            || !self.compare_hires_loading.is_empty()
+        {
+            ctx.request_repaint_after(std::time::Duration::from_millis(35));
+        }
         // Interactive Toast with optional "Open Export Folder" button
         if let Some((msg, until, dir_opt)) = self.toast.clone() {
             if ctx.input(|i| i.time) < until {
                 egui::Area::new(egui::Id::new("toast_area"))
-                    .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -28.0])
+                    .anchor(
+                        if self.view==ViewMode::Develop {egui::Align2::LEFT_TOP} else {egui::Align2::CENTER_BOTTOM},
+                        if self.view==ViewMode::Develop {[14.,66.]} else {[0.,-28.]},
+                    )
                     .order(egui::Order::Foreground)
                     .show(ctx, |ui| {
                         egui::Frame::NONE
@@ -3017,12 +3310,15 @@ impl PortraitApp {
                 // Single clean Import row (Folder primary + File icon)
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    if primary_button(ui, Some(Icon::FolderPlus), "导入文件夹", true).clicked() {
+                    if primary_button(ui, Some(Icon::FolderPlus), "导入文件夹", self.import_task.is_none())
+                        .on_hover_text("仅索引原路径，浏览时按需生成缩略图，不复制原片")
+                        .clicked()
+                    {
                         if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                             self.start_import(vec![dir]);
                         }
                     }
-                    if icon_button(ui, Icon::ImagePlus, "导入单张或多张图片", false, true).clicked()
+                    if icon_button(ui, Icon::ImagePlus, "导入单张或多张图片", false, self.import_task.is_none()).clicked()
                     {
                         if let Some(files) = rfd::FileDialog::new()
                             .add_filter(
@@ -3048,8 +3344,8 @@ impl PortraitApp {
                 ui.add_space(6.0);
 
                 let total_cnt = self.photos.len();
-                let pick_cnt = self.photos.iter().filter(|p| p.flag > 0).count();
-                let edited_cnt = self.photos.iter().filter(|p| p.rev > 0).count();
+                let pick_cnt = self.picked_count;
+                let edited_cnt = self.edited_count;
 
                 if sidebar_row(
                     ui,
@@ -3101,11 +3397,12 @@ impl PortraitApp {
                 );
                 ui.add_space(6.0);
 
+                let footer = if self.folder_filter.is_empty() { 0.0 } else { 48.0 };
                 egui::ScrollArea::vertical()
+                    .max_height((ui.available_height() - footer).max(32.0))
                     .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        let folders = self.folders.clone();
-                        for f in folders {
+                    .show_rows(ui, 32.0, self.folders.len(), |ui, range| {
+                        for f in &self.folders[range] {
                             let short = Path::new(&f.folder)
                                 .file_name()
                                 .and_then(|s| s.to_str())
@@ -3121,31 +3418,31 @@ impl PortraitApp {
                             .on_hover_text(&f.folder)
                             .clicked()
                             {
-                                self.folder_filter = f.folder;
-                            }
-                        }
-
-                        if !self.folder_filter.is_empty() {
-                            ui.add_space(10.0);
-                            if ghost_button(ui, Some(Icon::Folder), "重新定位目录…", false)
-                                .on_hover_text("原图目录移动后重新关联，保留所有调色与历史")
-                                .clicked()
-                            {
-                                if let Some(new_dir) = rfd::FileDialog::new().pick_folder() {
-                                    match self.catalog.relink_folder(&self.folder_filter, &new_dir)
-                                    {
-                                        Ok(n) => {
-                                            self.folder_filter =
-                                                new_dir.to_string_lossy().to_string();
-                                            self.refresh_catalog();
-                                            self.notify(ctx, format!("已重新关联 {n} 张照片"));
-                                        }
-                                        Err(e) => self.notify(ctx, format!("重定位失败: {e}")),
-                                    }
-                                }
+                                self.folder_filter = f.folder.clone();
                             }
                         }
                     });
+
+                if !self.folder_filter.is_empty() {
+                    ui.add_space(10.0);
+                    if ghost_button(ui, Some(Icon::Folder), "重新定位目录…", false)
+                        .on_hover_text("原图目录移动后重新关联，保留所有调色与历史")
+                        .clicked()
+                    {
+                        if let Some(new_dir) = rfd::FileDialog::new().pick_folder() {
+                            match self.catalog.relink_folder(&self.folder_filter, &new_dir)
+                            {
+                                Ok(n) => {
+                                    self.folder_filter =
+                                        new_dir.to_string_lossy().to_string();
+                                    self.refresh_catalog();
+                                    self.notify(ctx, format!("已重新关联 {n} 张照片"));
+                                }
+                                Err(e) => self.notify(ctx, format!("重定位失败: {e}")),
+                            }
+                        }
+                    }
+                }
             });
 
         // Central Library Area: Clean top Filter & Batch Bar + Photo Grid
@@ -3196,7 +3493,7 @@ impl PortraitApp {
                                                 self.search_query.clear();
                                             }
                                             if ghost_button(ui, None, "语义", self.semantic_search)
-                                                .on_hover_text("自然语言视觉语义搜图（例：日落、逆光、蓝天、人像、夜景）")
+                                                .on_hover_text("按名称和标签搜索。运行智能选片后还可按视觉特征搜索，如日落、人像、夜景。")
                                                 .clicked()
                                             {
                                                 self.semantic_search = !self.semantic_search;
@@ -3385,6 +3682,9 @@ impl PortraitApp {
                                             {
                                                 self.remove_selected_from_catalog(ctx, frame);
                                             }
+                                            if self.selected_ids.len()>1{
+                                                ui.menu_button("组照",|ui|self.series_menu(ctx,ui,frame));
+                                            }
                                             if self.selected_ids.len() > 1
                                                 && self.active_photo.is_some()
                                                 && ghost_button(
@@ -3413,8 +3713,7 @@ impl PortraitApp {
                     .fill(BG_STAGE)
                     .inner_margin(Margin::same(16))
                     .show(ui, |ui| {
-                        let visible: Vec<PhotoRecord> =
-                            self.visible_photos().into_iter().cloned().collect();
+                        let visible = self.visible_photos();
 
                         // Distinct Empty Catalog vs Zero Filter Match states!
                         if self.photos.is_empty() {
@@ -3436,7 +3735,7 @@ impl PortraitApp {
                                         paint_icon(ui.painter(), ir, Icon::Aperture, ACCENT);
                                         ui.add_space(12.0);
                                         ui.label(
-                                            egui::RichText::new("导入照片文件夹，开始暗房精修")
+                                            egui::RichText::new("导入照片文件夹，开始修图")
                                                 .font(bold_font(16.0))
                                                 .color(INK),
                                         );
@@ -3457,7 +3756,7 @@ impl PortraitApp {
                                                     ui,
                                                     Some(Icon::FolderPlus),
                                                     "导入文件夹",
-                                                    true,
+                                                    self.import_task.is_none(),
                                                 )
                                                 .clicked()
                                                 {
@@ -3525,11 +3824,12 @@ impl PortraitApp {
                             return;
                         }
 
-                        let card_w = 198.0f32;
-                        let card_h = 180.0f32;
-                        let gap = 12.0f32;
-                        let avail_w = ui.available_width().max(card_w);
-                        let cols = ((avail_w / (card_w + gap)).floor() as usize).max(1);
+                        // Each cell owns its image and caption. The row layout only places cells.
+                        let gap = 8.0f32;
+                        let avail_w = ui.available_width().max(120.0);
+                        let cols = (((avail_w + gap) / (188.0 + gap)).floor() as usize).max(1);
+                        let card_w = ((avail_w + gap) / cols as f32 - gap).floor();
+                        let card_h = (card_w * 0.78).round() + 32.0;
                         let rows_count = visible.len().div_ceil(cols);
 
                         let mut clicked_id = None;
@@ -3538,9 +3838,10 @@ impl PortraitApp {
                         let ctrl = ui.input(|i| i.modifiers.ctrl);
                         let shift = ui.input(|i| i.modifiers.shift);
 
+                        ui.spacing_mut().item_spacing.y = gap;
                         egui::ScrollArea::vertical().show_rows(
                             ui,
-                            card_h + gap,
+                            card_h,
                             rows_count,
                             |ui, row_range| {
                                 for r in row_range {
@@ -3561,189 +3862,137 @@ impl PortraitApp {
                                             } else {
                                                 Stroke::NONE
                                             };
-                                            let resp = egui::Frame::NONE
-                                                .fill(BG_HEADER)
-                                                .stroke(stroke)
-                                                .corner_radius(CornerRadius::same(6))
-                                                .inner_margin(Margin::same(6))
-                                                .show(ui, |ui| {
-                                                    ui.set_width(card_w - 12.0);
-                                                    ui.set_height(card_h - 12.0);
-                                                    let img_size = Vec2::new(card_w - 12.0, 126.0);
-                                                    let (img_rect, _) = ui.allocate_exact_size(
-                                                        img_size,
-                                                        Sense::hover(),
+                                            let (cell, resp) = ui.allocate_exact_size(
+                                                Vec2::new(card_w, card_h), Sense::click(),
+                                            );
+                                            ui.painter().rect_filled(cell, 5.0, if resp.hovered() { BG_CARD } else { BG_HEADER });
+                                            ui.painter().rect_stroke(cell, 5.0, stroke, egui::StrokeKind::Inside);
+                                            let img_rect = Rect::from_min_max(
+                                                cell.min + Vec2::splat(4.0),
+                                                cell.max - Vec2::new(4.0, 28.0),
+                                            );
+                                            ui.painter().rect_filled(
+                                                img_rect,
+                                                CornerRadius::same(4),
+                                                BG_STAGE,
+                                            );
+                                            if ui.is_rect_visible(img_rect) {
+                                                if let Some(tex) = self.get_or_queue_thumb_for(photo) {
+                                                    draw_contained_thumb(ui, img_rect, tex, 3);
+                                                } else if self.failed_thumbs.contains(&photo.thumb_key()) {
+                                                    ui.painter().text(
+                                                        img_rect.center(), egui::Align2::CENTER_CENTER,
+                                                        "无预览 · 双击修图", FontId::proportional(FONT_SM), MUTED,
                                                     );
-                                                    ui.painter().rect_filled(
-                                                        img_rect,
-                                                        CornerRadius::same(4),
-                                                        BG_STAGE,
-                                                    );
-                                                    let tex_opt =
-                                                        self.get_or_queue_thumb_for(photo).cloned();
-                                                    if let Some(tex) = tex_opt {
-                                                        draw_contained_thumb(ui, img_rect, &tex, 3);
+                                                }
+                                            }
+                                            // Flag / Color / Cull score subtle overlay
+                                            if photo.flag != 0 {
+                                                let (ftxt, fcol) = if photo.flag > 0 {
+                                                    ("留", OK)
+                                                } else {
+                                                    ("汰", ERR)
+                                                };
+                                                let br = Rect::from_min_size(
+                                                    img_rect.min + Vec2::new(4.0, 4.0),
+                                                    Vec2::new(18.0, 16.0),
+                                                );
+                                                ui.painter().rect_filled(
+                                                    br,
+                                                    CornerRadius::same(4),
+                                                    Color32::from_rgba_unmultiplied(
+                                                        16, 16, 16, 215,
+                                                    ),
+                                                );
+                                                ui.painter().text(
+                                                    br.center(),
+                                                    egui::Align2::CENTER_CENTER,
+                                                    ftxt,
+                                                    FontId::proportional(FONT_XS),
+                                                    fcol,
+                                                );
+                                            }
+                                            if !photo.color_label.is_empty() {
+                                                let ccol = match photo.color_label.as_str() {
+                                                    "red" => Color32::from_rgb(218, 86, 86),
+                                                    "yellow" => {
+                                                        Color32::from_rgb(226, 190, 78)
                                                     }
-                                                    // Flag / Color / Cull score subtle overlay
-                                                    if photo.flag != 0 {
-                                                        let (ftxt, fcol) = if photo.flag > 0 {
-                                                            ("留", OK)
-                                                        } else {
-                                                            ("汰", ERR)
-                                                        };
-                                                        let br = Rect::from_min_size(
-                                                            img_rect.min + Vec2::new(4.0, 4.0),
-                                                            Vec2::new(18.0, 16.0),
-                                                        );
-                                                        ui.painter().rect_filled(
-                                                            br,
-                                                            CornerRadius::same(4),
-                                                            Color32::from_rgba_unmultiplied(
-                                                                16, 16, 16, 215,
-                                                            ),
-                                                        );
-                                                        ui.painter().text(
-                                                            br.center(),
-                                                            egui::Align2::CENTER_CENTER,
-                                                            ftxt,
-                                                            FontId::proportional(FONT_XS),
-                                                            fcol,
-                                                        );
+                                                    "green" => {
+                                                        Color32::from_rgb(92, 186, 112)
                                                     }
-                                                    if !photo.color_label.is_empty() {
-                                                        let ccol = match photo.color_label.as_str() {
-                                                            "red" => Color32::from_rgb(218, 86, 86),
-                                                            "yellow" => {
-                                                                Color32::from_rgb(226, 190, 78)
-                                                            }
-                                                            "green" => {
-                                                                Color32::from_rgb(92, 186, 112)
-                                                            }
-                                                            "blue" => {
-                                                                Color32::from_rgb(90, 148, 224)
-                                                            }
-                                                            _ => ACCENT,
-                                                        };
-                                                        let cx = img_rect.left()
-                                                            + if photo.flag != 0 {
-                                                                30.0
-                                                            } else {
-                                                                11.0
-                                                            };
-                                                        ui.painter().circle_filled(
-                                                            Pos2::new(cx, img_rect.top() + 12.0),
-                                                            4.2,
-                                                            ccol,
-                                                        );
+                                                    "blue" => {
+                                                        Color32::from_rgb(90, 148, 224)
                                                     }
-                                                    if photo.cull_score > 0.5 {
-                                                        let sr = Rect::from_min_size(
-                                                            Pos2::new(
-                                                                img_rect.right() - 28.0,
-                                                                img_rect.top() + 4.0,
-                                                            ),
-                                                            Vec2::new(24.0, 16.0),
-                                                        );
-                                                        ui.painter().rect_filled(
-                                                            sr,
-                                                            CornerRadius::same(4),
-                                                            Color32::from_rgba_unmultiplied(
-                                                                16, 16, 16, 215,
-                                                            ),
-                                                        );
-                                                        ui.painter().text(
-                                                            sr.center(),
-                                                            egui::Align2::CENTER_CENTER,
-                                                            format!("{:.0}", photo.cull_score),
-                                                            FontId::monospace(FONT_XS),
-                                                            INK_SUB,
-                                                        );
-                                                    }
-                                                    ui.add_space(5.0);
-                                                    ui.horizontal(|ui| {
-                                                        let right_reserve =
-                                                            if photo.raw { 42.0 } else { 14.0 };
-                                                        let short = truncate_to_width(
-                                                            ui.painter(),
-                                                            &photo.name,
-                                                            FontId::proportional(FONT_SM),
-                                                            (card_w - 22.0 - right_reserve)
-                                                                .max(40.0),
-                                                        );
-                                                        ui.label(
-                                                            egui::RichText::new(short)
-                                                                .size(FONT_SM)
-                                                                .color(INK_SUB),
-                                                        );
-                                                        ui.with_layout(
-                                                            egui::Layout::right_to_left(
-                                                                egui::Align::Center,
-                                                            ),
-                                                            |ui| {
-                                                                if photo.rev > 0 {
-                                                                    let (dr, _) = ui
-                                                                        .allocate_exact_size(
-                                                                            Vec2::splat(7.0),
-                                                                            Sense::hover(),
-                                                                        );
-                                                                    ui.painter().circle_filled(
-                                                                        dr.center(),
-                                                                        3.0,
-                                                                        ACCENT,
-                                                                    );
-                                                                }
-                                                                if photo.raw {
-                                                                    ui.label(
-                                                                        egui::RichText::new("RAW")
-                                                                            .font(FontId::monospace(
-                                                                                FONT_XS,
-                                                                            ))
-                                                                            .color(WARN),
-                                                                    );
-                                                                }
-                                                            },
-                                                        );
-                                                    });
-                                                    ui.horizontal(|ui| {
-                                                        ui.spacing_mut().item_spacing.x = 2.0;
-                                                        for _ in 1..=photo.stars {
-                                                            let (sr, _) = ui.allocate_exact_size(
-                                                                Vec2::splat(11.0),
-                                                                Sense::hover(),
-                                                            );
-                                                            paint_icon(
-                                                                ui.painter(),
-                                                                sr,
-                                                                Icon::StarFilled,
-                                                                WARN,
-                                                            );
-                                                        }
-                                                        if !photo.state.is_empty() {
-                                                            ui.label(
-                                                                egui::RichText::new(&photo.state)
-                                                                    .size(FONT_XS)
-                                                                    .color(OK),
-                                                            );
-                                                        }
-                                                        if !photo.review.is_empty() {
-                                                            ui.label(
-                                                                egui::RichText::new("待复核")
-                                                                    .size(FONT_XS)
-                                                                    .color(WARN),
-                                                            )
-                                                            .on_hover_text(&photo.review);
-                                                        }
-                                                    });
-                                                })
-                                                .response
-                                                .interact(Sense::click());
+                                                    _ => ACCENT,
+                                                };
+                                                let cx = img_rect.left()
+                                                    + if photo.flag != 0 {
+                                                        30.0
+                                                    } else {
+                                                        11.0
+                                                    };
+                                                ui.painter().circle_filled(
+                                                    Pos2::new(cx, img_rect.top() + 12.0),
+                                                    4.2,
+                                                    ccol,
+                                                );
+                                            }
+                                            if photo.cull_score > 0.5 {
+                                                let sr = Rect::from_min_size(
+                                                    Pos2::new(
+                                                        img_rect.right() - 28.0,
+                                                        img_rect.top() + 4.0,
+                                                    ),
+                                                    Vec2::new(24.0, 16.0),
+                                                );
+                                                ui.painter().rect_filled(
+                                                    sr,
+                                                    CornerRadius::same(4),
+                                                    Color32::from_rgba_unmultiplied(
+                                                        16, 16, 16, 215,
+                                                    ),
+                                                );
+                                                ui.painter().text(
+                                                    sr.center(),
+                                                    egui::Align2::CENTER_CENTER,
+                                                    format!("{:.0}", photo.cull_score),
+                                                    FontId::monospace(FONT_XS),
+                                                    INK_SUB,
+                                                );
+                                            }
+                                            let name = truncate_to_width(
+                                                ui.painter(), &photo.name, FontId::proportional(FONT_SM), card_w - 16.0,
+                                            );
+                                            ui.painter().text(
+                                                Pos2::new(cell.center().x, cell.bottom() - 14.0),
+                                                egui::Align2::CENTER_CENTER, name, FontId::proportional(FONT_SM),
+                                                if is_act { INK } else { INK_SUB },
+                                            );
+                                            let mut tags = Vec::new();
+                                            if photo.raw { tags.push("RAW".to_owned()); }
+                                            if photo.rev > 0 { tags.push("已修".to_owned()); }
+                                            if photo.stars > 0 { tags.push(format!("{} 星", photo.stars)); }
+                                            if !photo.state.is_empty() { tags.push(photo.state.clone()); }
+                                            if !photo.review.is_empty() { tags.push("待复核".to_owned()); }
+                                            if !tags.is_empty() {
+                                                let font = FontId::proportional(FONT_XS);
+                                                let label = truncate_to_width(ui.painter(), &tags.join("  "), font.clone(), img_rect.width()-16.0);
+                                                let galley = ui.painter().layout_no_wrap(label, font, Color32::WHITE);
+                                                let pos = img_rect.left_bottom() + Vec2::new(7.0, -galley.size().y-5.0);
+                                                ui.painter().rect_filled(Rect::from_min_size(pos,galley.size()).expand2(Vec2::new(4.0,2.0)), 3.0, Color32::from_black_alpha(180));
+                                                ui.painter().galley(pos, galley, Color32::WHITE);
+                                            }
+                                            let resp = resp.on_hover_text(if photo.review.is_empty() {
+                                                photo.name.clone()
+                                            } else { format!("{}\n{}",photo.name,photo.review) });
 
                                             // Right-click context menu on every photo card
                                             let pid = photo.id;
                                             let has_clip = self.clipboard_recipe.is_some();
                                             let multi = self.selected_ids.len() > 1;
                                             resp.context_menu(|ui| {
-                                                if ui.button("进入暗房修图 (Enter)").clicked() {
+                                                if ui.button("进入修图 (Enter)").clicked() {
                                                     ctx_action = Some((pid, "develop"));
                                                     ui.close_menu();
                                                 }
@@ -3771,6 +4020,11 @@ impl PortraitApp {
                                                     ctx_action = Some((pid, "paste"));
                                                     ui.close_menu();
                                                 }
+                                                if multi {
+                                                    for (key,name) in series::MODES {
+                                                        if ui.button(*name).clicked(){ctx_action=Some((pid,*key));ui.close_menu();}
+                                                    }
+                                                }
                                                 if multi
                                                     && ui
                                                         .button("同步样式到已选照片")
@@ -3797,12 +4051,14 @@ impl PortraitApp {
                                             }
                                         }
                                     });
-                                    ui.add_space(gap);
                                 }
                             },
                         );
 
                         if let Some((pid, act)) = ctx_action {
+                            if self.active_id != Some(pid) {
+                                self.deactivate_decoder();
+                            }
                             self.active_id = Some(pid);
                             self.active_photo = self.catalog.get_photo(pid).ok();
                             if let Some(row) = &self.active_photo {
@@ -3826,6 +4082,7 @@ impl PortraitApp {
                                 "copy" => self.copy_active_recipe(ctx),
                                 "paste" => self.paste_recipe_to_active(ctx, frame),
                                 "sync" => self.batch_sync_selected(ctx),
+                                "focus"|"hdr"|"denoise"|"match_skin" =>self.start_series(ctx,act),
                                 "reveal" => {
                                     if let Some(row) = &self.active_photo {
                                         open_in_explorer(row.disk_path());
@@ -3835,7 +4092,7 @@ impl PortraitApp {
                                 _ => {}
                             }
                         } else if let Some(id) = double_clicked_id {
-                            self.selected_ids.clear();
+                            if !self.selected_ids.contains(&id){self.selected_ids.clear();}
                             self.selected_ids.insert(id);
                             self.last_clicked_id = Some(id);
                             self.open_photo(id, frame, true);
@@ -3877,43 +4134,47 @@ impl PortraitApp {
                             }
                             self.draft_dirty = false;
                             self.ai_preview_overlay = None;
-                            self.active_decoded = None;
-                            self.active_decode_error = None;
+                            self.deactivate_decoder();
                             self.refresh_undo_cache();
                         }
                     });
             });
     }
 
-    /// 2–4 Photo Synchronized Survey / Compare View with real high-res 1600px focus inspection & cursor-anchored zoom!
+    /// Explicit selection only. Never fill slots with unrelated library items.
     fn show_compare_view(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
-        let visible: Vec<PhotoRecord> = self.visible_photos().into_iter().cloned().collect();
-        let mut compare_list: Vec<PhotoRecord> = if self.selected_ids.len() >= 2 {
-            visible
-                .iter()
-                .filter(|p| self.selected_ids.contains(&p.id))
-                .take(4)
-                .cloned()
-                .collect()
-        } else {
-            visible.iter().take(4).cloned().collect()
-        };
-        if compare_list.is_empty() {
-            compare_list = self.photos.iter().take(4).cloned().collect();
+        let visible = self.visible_photos();
+        let compare_list: Vec<_> = visible.iter()
+            .filter(|p| self.selected_ids.contains(&p.id)).take(4).cloned().collect();
+        let count = self.selected_ids.len();
+        if !(2..=4).contains(&count) || count != compare_list.len() {
+            egui::CentralPanel::default().frame(egui::Frame::NONE.fill(BG_STAGE)).show(ctx, |ui| {
+                ui.add_space((ui.available_height() * 0.35).max(8.0));
+                ui.vertical_centered(|ui| {
+                    ui.label(egui::RichText::new("选择要对比的照片").font(bold_font(20.0)).color(INK));
+                    ui.add_space(8.0);
+                    ui.label(format!("已选 {count} 张。请在图库中按住 Ctrl 点选 2–4 张，或按住 Shift 连选。"));
+                    ui.label("只比较当前视图中选中的照片。单张修图前后对比请使用修图页的分屏功能。");
+                    ui.add_space(14.0);
+                    if primary_button(ui, Some(Icon::Grid), "回图库选片", true).clicked() {
+                        self.view = ViewMode::Library;
+                    }
+                });
+            });
+            return;
         }
-
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(BG_STAGE).inner_margin(Margin::same(14)))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new(format!("多图同步对比 · {} 张", compare_list.len()))
+                        egui::RichText::new(match count { 2 => "左右对比 · A / B", 3 => "三张并排 · A / B / C", _ => "四张同时对比 · 上排 A / B，下排 C / D" })
                             .font(bold_font(FONT_MD))
                             .color(INK),
                     );
                     ui.label(
                         egui::RichText::new(format!(
-                            "· 缩放 {:.0}%",
+                            "· 同步缩放 {:.0}%",
                             self.compare_zoom * 100.0
                         ))
                         .font(FontId::monospace(FONT_SM))
@@ -3931,7 +4192,7 @@ impl PortraitApp {
                             "200% 对焦核查",
                             self.compare_zoom >= 1.9,
                         )
-                        .on_hover_text("自动加载 1600px 高清解码画面进行同步对焦检查")
+                        .on_hover_text("按需加载最长边 1600 像素的预览。RAW 使用内嵌预览。")
                         .clicked()
                         {
                             self.compare_zoom = if self.compare_zoom >= 1.9 { 1.0 } else { 2.0 };
@@ -3943,11 +4204,7 @@ impl PortraitApp {
                 });
                 ui.add_space(10.0);
 
-                let cols = if compare_list.len() <= 2 {
-                    compare_list.len().max(1)
-                } else {
-                    2
-                };
+                let cols = if count == 4 { 2 } else { count };
                 let rows = compare_list.len().div_ceil(cols).max(1);
                 let avail = ui.available_size();
                 let gap = 10.0;
@@ -3957,6 +4214,7 @@ impl PortraitApp {
                 let mut open_dev: Option<i64> = None;
                 let mut set_flag_req: Option<(i64, i8)> = None;
 
+                ui.spacing_mut().item_spacing.y = gap;
                 for r in 0..rows {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = gap;
@@ -3978,171 +4236,157 @@ impl PortraitApp {
                                 .fill(BG_HEADER)
                                 .stroke(border)
                                 .corner_radius(CornerRadius::same(6))
-                                .inner_margin(Margin::same(8))
+                                .inner_margin(Margin::same(6))
                                 .show(ui, |ui| {
-                                    ui.set_width(tile_w - 16.0);
-                                    ui.set_height(tile_h - 16.0);
-                                    let img_h = (tile_h - 58.0).max(80.0);
-                                    let (img_rect, resp) = ui.allocate_exact_size(
-                                        Vec2::new(tile_w - 16.0, img_h),
-                                        Sense::click_and_drag(),
-                                    );
-                                    if resp.hovered() {
-                                        let sc = ctx.input(|i| i.raw_scroll_delta.y);
-                                        if sc.abs() > 0.1 {
-                                            let old_z = self.compare_zoom;
-                                            let f = if sc > 0.0 { 1.16 } else { 1.0 / 1.16 };
-                                            let new_z = (old_z * f).clamp(1.0, 5.0);
-                                            let cnorm = ctx
-                                                .pointer_hover_pos()
-                                                .map(|p| {
-                                                    [
-                                                        (p.x - img_rect.left())
-                                                            / img_rect.width().max(1.0),
-                                                        (p.y - img_rect.top())
-                                                            / img_rect.height().max(1.0),
-                                                    ]
-                                                })
-                                                .unwrap_or([0.5, 0.5]);
-                                            self.compare_pan = zoom_around_cursor(
-                                                old_z,
-                                                new_z,
-                                                self.compare_pan,
-                                                cnorm,
-                                            );
-                                            self.compare_zoom = if new_z <= 1.02 { 1.0 } else { new_z };
+                                    // A tile inherits the horizontal parent unless its layout is explicit.
+                                    let inner = Vec2::new(tile_w - 16.0, tile_h - 16.0);
+                                    ui.allocate_ui_with_layout(inner, egui::Layout::top_down(egui::Align::Min), |ui| {
+                                        ui.set_width(inner.x);
+                                        ui.spacing_mut().item_spacing.y = 4.0;
+                                        let (img_rect, resp) = ui.allocate_exact_size(
+                                            Vec2::new(inner.x, inner.y - 34.0), Sense::click_and_drag(),
+                                        );
+                                        if resp.hovered() {
+                                            let sc = ctx.input(|i| i.raw_scroll_delta.y);
+                                            if sc.abs() > 0.1 {
+                                                let old_z = self.compare_zoom;
+                                                let f = if sc > 0.0 { 1.16 } else { 1.0 / 1.16 };
+                                                let new_z = (old_z * f).clamp(1.0, 5.0);
+                                                let cnorm = ctx
+                                                    .pointer_hover_pos()
+                                                    .map(|p| {
+                                                        [
+                                                            (p.x - img_rect.left())
+                                                                / img_rect.width().max(1.0),
+                                                            (p.y - img_rect.top())
+                                                                / img_rect.height().max(1.0),
+                                                        ]
+                                                    })
+                                                    .unwrap_or([0.5, 0.5]);
+                                                self.compare_pan = zoom_around_cursor(
+                                                    old_z,
+                                                    new_z,
+                                                    self.compare_pan,
+                                                    cnorm,
+                                                );
+                                                self.compare_zoom = if new_z <= 1.02 { 1.0 } else { new_z };
+                                            }
                                         }
-                                    }
-                                    if resp.dragged() && self.compare_zoom > 1.01 {
-                                        let d = resp.drag_delta();
-                                        let max_p = (1.0 - 1.0 / self.compare_zoom) * 0.5;
-                                        self.compare_pan[0] = (self.compare_pan[0]
-                                            - d.x / (img_rect.width() * self.compare_zoom))
-                                            .clamp(-max_p, max_p);
-                                        self.compare_pan[1] = (self.compare_pan[1]
-                                            - d.y / (img_rect.height() * self.compare_zoom))
-                                            .clamp(-max_p, max_p);
-                                    }
-                                    if resp.double_clicked() {
-                                        open_dev = Some(photo.id);
-                                    }
-                                    ui.painter().rect_filled(
-                                        img_rect,
-                                        CornerRadius::same(4),
-                                        BG_STAGE,
-                                    );
-                                    // Prefer 1600px high-res texture when zoomed > 1.05x!
-                                    let need_hires = self.compare_zoom > 1.05;
-                                    let hires_tex = if need_hires {
-                                        self.get_or_queue_compare_hires(photo).cloned()
-                                    } else {
-                                        None
-                                    };
-                                    let tex_opt = hires_tex
-                                        .or_else(|| self.get_or_queue_thumb_for(photo).cloned());
-                                    if let Some(tex) = tex_opt {
-                                        let vw = 1.0 / self.compare_zoom;
-                                        let vh = 1.0 / self.compare_zoom;
-                                        let cx = (0.5 + self.compare_pan[0])
-                                            .clamp(vw * 0.5, 1.0 - vw * 0.5);
-                                        let cy = (0.5 + self.compare_pan[1])
-                                            .clamp(vh * 0.5, 1.0 - vh * 0.5);
-                                        let uv = Rect::from_min_max(
-                                            Pos2::new(cx - vw * 0.5, cy - vh * 0.5),
-                                            Pos2::new(cx + vw * 0.5, cy + vh * 0.5),
-                                        );
-                                        let sz = tex.size_vec2();
-                                        let ia = (sz.x / sz.y.max(1.0)).max(0.05);
-                                        let ba =
-                                            (img_rect.width() / img_rect.height().max(1.0)).max(0.05);
-                                        let (dw, dh) = if ba > ia {
-                                            (img_rect.height() * ia, img_rect.height())
-                                        } else {
-                                            (img_rect.width(), img_rect.width() / ia)
-                                        };
-                                        let dr = Rect::from_center_size(
-                                            img_rect.center(),
-                                            Vec2::new(dw, dh),
-                                        );
-                                        ui.painter().image(tex.id(), dr, uv, Color32::WHITE);
-                                    }
-                                    if need_hires && self.compare_hires_loading.contains(&photo.id) {
-                                        let br = Rect::from_min_size(
-                                            img_rect.min + Vec2::new(8.0, 8.0),
-                                            Vec2::new(92.0, 20.0),
-                                        );
+                                        if resp.dragged() && self.compare_zoom > 1.01 {
+                                            let d = resp.drag_delta();
+                                            let max_p = (1.0 - 1.0 / self.compare_zoom) * 0.5;
+                                            self.compare_pan[0] = (self.compare_pan[0]
+                                                - d.x / (img_rect.width() * self.compare_zoom))
+                                                .clamp(-max_p, max_p);
+                                            self.compare_pan[1] = (self.compare_pan[1]
+                                                - d.y / (img_rect.height() * self.compare_zoom))
+                                                .clamp(-max_p, max_p);
+                                        }
+                                        if resp.double_clicked() {
+                                            open_dev = Some(photo.id);
+                                        }
                                         ui.painter().rect_filled(
-                                            br,
+                                            img_rect,
                                             CornerRadius::same(4),
-                                            Color32::from_rgba_unmultiplied(20, 20, 20, 220),
+                                            BG_STAGE,
                                         );
-                                        ui.painter().text(
-                                            br.center(),
-                                            egui::Align2::CENTER_CENTER,
-                                            "加载高清核查…",
-                                            FontId::proportional(FONT_XS),
-                                            INK_SUB,
-                                        );
-                                    }
-                                    ui.add_space(6.0);
-                                    ui.horizontal(|ui| {
-                                        let short = truncate_to_width(
-                                            ui.painter(),
-                                            &photo.name,
-                                            FontId::proportional(FONT_SM),
-                                            (tile_w - 220.0).max(60.0),
-                                        );
-                                        ui.label(
-                                            egui::RichText::new(short)
-                                                .size(FONT_SM)
-                                                .color(INK_SUB),
-                                        );
-                                        if photo.cull_score > 0.5 {
-                                            ui.label(
-                                                egui::RichText::new(format!(
-                                                    "· {:.0}分",
-                                                    photo.cull_score
-                                                ))
-                                                .font(FontId::monospace(FONT_XS))
-                                                .color(MUTED),
-                                            )
-                                            .on_hover_text(&photo.cull_note);
+                                        // Prefer 1600px high-res texture when zoomed > 1.05x!
+                                        let need_hires = self.compare_zoom > 1.05;
+                                        let hires_tex = if need_hires {
+                                            self.get_or_queue_compare_hires(photo).cloned()
+                                        } else {
+                                            None
+                                        };
+                                        let tex_opt = hires_tex
+                                            .or_else(|| self.get_or_queue_thumb_for(photo).cloned());
+                                        if let Some(tex) = tex_opt {
+                                            let vw = 1.0 / self.compare_zoom;
+                                            let vh = 1.0 / self.compare_zoom;
+                                            let cx = (0.5 + self.compare_pan[0])
+                                                .clamp(vw * 0.5, 1.0 - vw * 0.5);
+                                            let cy = (0.5 + self.compare_pan[1])
+                                                .clamp(vh * 0.5, 1.0 - vh * 0.5);
+                                            let uv = Rect::from_min_max(
+                                                Pos2::new(cx - vw * 0.5, cy - vh * 0.5),
+                                                Pos2::new(cx + vw * 0.5, cy + vh * 0.5),
+                                            );
+                                            let sz = tex.size_vec2();
+                                            let ia = (sz.x / sz.y.max(1.0)).max(0.05);
+                                            let ba =
+                                                (img_rect.width() / img_rect.height().max(1.0)).max(0.05);
+                                            let (dw, dh) = if ba > ia {
+                                                (img_rect.height() * ia, img_rect.height())
+                                            } else {
+                                                (img_rect.width(), img_rect.width() / ia)
+                                            };
+                                            let dr = Rect::from_center_size(
+                                                img_rect.center(),
+                                                Vec2::new(dw, dh),
+                                            );
+                                            ui.painter().image(tex.id(), dr, uv, Color32::WHITE);
                                         }
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                ui.spacing_mut().item_spacing.x = 4.0;
-                                                if ghost_button(ui, None, "修图", false)
-                                                    .on_hover_text("在暗房中打开精修")
-                                                    .clicked()
-                                                {
-                                                    open_dev = Some(photo.id);
-                                                }
-                                                if ghost_button(ui, None, "淘汰", photo.flag < 0)
-                                                    .on_hover_text("标记淘汰 (X)")
-                                                    .clicked()
-                                                {
-                                                    set_flag_req = Some((
-                                                        photo.id,
-                                                        if photo.flag < 0 { 0 } else { -1 },
-                                                    ));
-                                                }
-                                                if ghost_button(ui, None, "留用", photo.flag > 0)
-                                                    .on_hover_text("标记留用 (P)")
-                                                    .clicked()
-                                                {
-                                                    set_flag_req = Some((
-                                                        photo.id,
-                                                        if photo.flag > 0 { 0 } else { 1 },
-                                                    ));
-                                                }
-                                            },
-                                        );
+                                        if need_hires && self.compare_hires_loading.contains(&photo.id) {
+                                            let br = Rect::from_min_size(
+                                                img_rect.min + Vec2::new(8.0, 8.0),
+                                                Vec2::new(92.0, 20.0),
+                                            );
+                                            ui.painter().rect_filled(
+                                                br,
+                                                CornerRadius::same(4),
+                                                Color32::from_rgba_unmultiplied(20, 20, 20, 220),
+                                            );
+                                            ui.painter().text(
+                                                br.center(),
+                                                egui::Align2::CENTER_CENTER,
+                                                "加载高清核查…",
+                                                FontId::proportional(FONT_XS),
+                                                INK_SUB,
+                                            );
+                                        }
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 4.0;
+                                            ui.label(egui::RichText::new(["A", "B", "C", "D"][idx]).color(ACCENT).strong());
+                                            let short = truncate_to_width(
+                                                ui.painter(), &photo.name, FontId::proportional(FONT_SM),
+                                                (inner.x - 204.0).max(45.0),
+                                            );
+                                            ui.label(egui::RichText::new(short).size(FONT_SM).color(INK))
+                                                .on_hover_text(format!("{}\n{}", photo.name, photo.cull_note));
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                                    if ghost_button(ui, None, "修图", false)
+                                                        .on_hover_text("打开修图")
+                                                        .clicked()
+                                                    {
+                                                        open_dev = Some(photo.id);
+                                                    }
+                                                    if ghost_button(ui, None, "淘汰", photo.flag < 0)
+                                                        .on_hover_text("标记淘汰 (X)")
+                                                        .clicked()
+                                                    {
+                                                        set_flag_req = Some((
+                                                            photo.id,
+                                                            if photo.flag < 0 { 0 } else { -1 },
+                                                        ));
+                                                    }
+                                                    if ghost_button(ui, None, "留用", photo.flag > 0)
+                                                        .on_hover_text("标记留用 (P)")
+                                                        .clicked()
+                                                    {
+                                                        set_flag_req = Some((
+                                                            photo.id,
+                                                            if photo.flag > 0 { 0 } else { 1 },
+                                                        ));
+                                                    }
+                                                },
+                                            );
+                                        });
                                     });
                                 });
                         }
                     });
-                    ui.add_space(gap);
                 }
 
                 if let Some((pid, fl)) = set_flag_req {
@@ -4293,7 +4537,7 @@ impl PortraitApp {
                             let (ir, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
                             paint_icon(ui.painter(), ir, Icon::Keyboard, ACCENT);
                             ui.label(
-                                egui::RichText::new("暗房快捷键指南")
+                                egui::RichText::new("PortraitLab 快捷键")
                                     .font(bold_font(FONT_LG))
                                     .color(INK),
                             );
@@ -4311,7 +4555,7 @@ impl PortraitApp {
                                     (
                                         "视图与导航",
                                         &[
-                                            ("G / C / D", "切换 图库 / 多图对比 / 暗房修图"),
+                                            ("G / C / D", "切换 图库 / 多图对比 / 修图"),
                                             ("Tab / F", "一键收起或展开侧栏与胶片带"),
                                             ("← / →", "切换上一张 / 下一张照片"),
                                             ("Enter", "图库中打开当前照片进入修图"),
@@ -4325,6 +4569,7 @@ impl PortraitApp {
                                             ("P / X / U", "标记 留用 / 淘汰 / 清除旗标"),
                                             ("6 – 9", "切换 红 / 黄 / 绿 / 蓝色标"),
                                             ("Ctrl+A / Shift+点选", "全选 / 连续区间多选"),
+                                            ("Esc", "停止导入，保留已完成的索引"),
                                             ("Ctrl+J", "创建无损虚拟副本"),
                                         ],
                                     ),
@@ -4340,6 +4585,7 @@ impl PortraitApp {
                                             ("Shift + 拖动滑块", "5 倍精细微调；单击数值可直接键入"),
                                             ("Ctrl+C / Ctrl+V", "复制 / 粘贴调色配方"),
                                             ("Ctrl+Z / Ctrl+Y", "撤销 / 重做"),
+                                            ("Ctrl+S", "另存当前照片的 JPEG 副本"),
                                         ],
                                     ),
                                 ];
@@ -4451,7 +4697,7 @@ impl PortraitApp {
             });
     }
 
-    fn show_settings_modal(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+    fn show_settings_modal(&mut self, ctx: &egui::Context, _frame: &eframe::Frame) {
         let screen = ctx.screen_rect();
         egui::Area::new(egui::Id::new("settings_scrim"))
             .fixed_pos(screen.min)
@@ -4496,14 +4742,20 @@ impl PortraitApp {
                                 }
                             });
                         });
-                        ui.add_space(4.0);
-                        ui.label(
-                            egui::RichText::new("密钥经系统级加密存储在本地，支持云端模型与本机 Ollama。")
-                                .size(FONT_SM)
-                                .color(MUTED),
-                        );
-                        ui.add_space(12.0);
-
+                        ui.add_space(10.);
+                        ui.horizontal(|ui|{
+                            ui.selectable_value(&mut self.local_models_tab,false,"AI 服务与偏好");
+                            ui.selectable_value(&mut self.local_models_tab,true,if self.model_task.is_some(){"本地模型 · 下载中"}else{"本地模型与下载"});
+                        });
+                        ui.add_space(10.);
+                        if self.local_models_tab {
+                            egui::ScrollArea::vertical().id_salt("vision_store").max_height((screen.height()-205.).max(180.)).show(ui,|ui|self.local_models_panel(ui));
+                            ui.add_space(8.);
+                            if primary_button(ui,None,"完成",true).clicked(){self.show_settings=false;self.draft_key_input.clear();}
+                            return;
+                        }
+                        ui.small("密钥由 Windows 加密保存在本机。云端请求跟随系统代理，本机模型直连。");
+                        ui.add_space(8.);
                         // Scrollable Body — guarantees footer CTA never clips at 640px height or 150% DPI!
                         let body_max_h = (screen.height() - 210.0).max(180.0);
                         egui::ScrollArea::vertical()
@@ -4539,7 +4791,8 @@ impl PortraitApp {
                                                         if !p.model.is_empty() {
                                                             self.draft_cfg.model = p.model.into();
                                                         }
-                                                        self.fetched_models.clear();
+                                                        self.draft_key_input.clear();
+                                                        self.reset_models(true);
                                                     }
                                                 }
                                             });
@@ -4559,79 +4812,24 @@ impl PortraitApp {
                                                         .clicked()
                                                     {
                                                         self.draft_cfg.protocol = *proto;
+                                                        self.reset_models(true);
                                                     }
                                                 }
                                             });
                                         ui.end_row();
 
                                         ui.label(egui::RichText::new("接口地址").size(FONT_SM).color(INK_SUB));
-                                        ui.add(
+                                        if ui.add(
                                             egui::TextEdit::singleline(&mut self.draft_cfg.url)
                                                 .desired_width(field_w)
                                                 .margin(Margin::symmetric(8, 6))
                                                 .hint_text("https://api.openai.com/v1"),
-                                        );
-                                        ui.end_row();
-
-                                        ui.label(egui::RichText::new("模型 ID").size(FONT_SM).color(INK_SUB));
-                                        ui.horizontal(|ui| {
-                                            ui.add(
-                                                egui::TextEdit::singleline(&mut self.draft_cfg.model)
-                                                    .desired_width((field_w - 86.0).max(120.0))
-                                                    .margin(Margin::symmetric(8, 6))
-                                                    .hint_text("gpt-4o / claude-sonnet-4 / gemini-2.5-pro"),
-                                            );
-                                            if ghost_button(ui, None, "获取列表", false).clicked()
-                                                && self.models_rx.is_none()
-                                            {
-                                                let cfg = self.draft_cfg.clone();
-                                                match self
-                                                    .resolve_api_key(&cfg.url, &self.draft_key_input)
-                                                {
-                                                    Ok(key) => {
-                                                        let (tx, rx) = mpsc::channel();
-                                                        self.models_rx = Some(rx);
-                                                        self.settings_status =
-                                                            ("正在获取模型列表…".into(), false);
-                                                        std::thread::spawn(move || {
-                                                            let rt = tokio::runtime::Builder::new_current_thread()
-                                                                .enable_all()
-                                                                .build();
-                                                            let res = rt
-                                                                .map_err(|e| e.to_string())
-                                                                .and_then(|r| {
-                                                                    r.block_on(list_models(&cfg, &key))
-                                                                        .map_err(|e| e.to_string())
-                                                                });
-                                                            let _ = tx.send(res);
-                                                        });
-                                                    }
-                                                    Err(e) => self.settings_status = (e, true),
-                                                }
-                                            }
-                                        });
-                                        ui.end_row();
-
-                                        if !self.fetched_models.is_empty() {
-                                            ui.label(egui::RichText::new("可选模型").size(FONT_SM).color(INK_SUB));
-                                            egui::ComboBox::from_id_salt("fetched_models_cb")
-                                                .width(field_w)
-                                                .selected_text(&self.draft_cfg.model)
-                                                .show_ui(ui, |ui| {
-                                                    for m in &self.fetched_models {
-                                                        if ui
-                                                            .selectable_label(
-                                                                &self.draft_cfg.model == m,
-                                                                m,
-                                                            )
-                                                            .clicked()
-                                                        {
-                                                            self.draft_cfg.model = m.clone();
-                                                        }
-                                                    }
-                                                });
-                                            ui.end_row();
+                                        ).changed() {
+                                            // Never reuse a newly typed credential with a different address.
+                                            self.draft_key_input.clear();
+                                            self.reset_models(true);
                                         }
+                                        ui.end_row();
 
                                         ui.label(egui::RichText::new("API Key").size(FONT_SM).color(INK_SUB));
                                         let hint = if self.has_saved_key
@@ -4642,13 +4840,48 @@ impl PortraitApp {
                                         } else {
                                             "填写 API Key（本机 Ollama 可留空）"
                                         };
-                                        ui.add(
+                                        let key_edit = ui.add(
                                             egui::TextEdit::singleline(&mut self.draft_key_input)
                                                 .password(true)
                                                 .desired_width(field_w)
                                                 .margin(Margin::symmetric(8, 6))
                                                 .hint_text(hint),
                                         );
+                                        if key_edit.changed() {
+                                            let pasted = ui.input(|i| i.events.iter().any(|e| matches!(e,egui::Event::Paste(_))));
+                                            self.reset_models(pasted || self.draft_key_input.is_empty());
+                                        }
+                                        if key_edit.lost_focus() && self.fetched_models.is_empty() && self.models_rx.is_none() {
+                                            self.reset_models(true);
+                                        }
+                                        ui.end_row();
+
+                                        ui.label(egui::RichText::new("模型").size(FONT_SM).color(INK_SUB));
+                                        ui.horizontal(|ui| {
+                                            let has_list = !self.fetched_models.is_empty();
+                                            let width = (field_w - 122.0).max(110.0);
+                                            if has_list && !self.manual_model {
+                                                let current = truncate_to_width(ui.painter(), &self.draft_cfg.model, FontId::proportional(FONT_SM),width-36.0);
+                                                egui::ComboBox::from_id_salt("model_choice")
+                                                    .width(width).selected_text(current).show_ui(ui,|ui| {
+                                                        for model in &self.fetched_models {
+                                                            ui.selectable_value(&mut self.draft_cfg.model,model.clone(),model);
+                                                        }
+                                                    });
+                                            } else if ui.add(egui::TextEdit::singleline(&mut self.draft_cfg.model)
+                                                .desired_width(width-14.0).margin(Margin::symmetric(7,6))
+                                                .hint_text("输入模型 ID 或获取列表")).changed() {
+                                                self.manual_model = true;
+                                            }
+                                            if has_list && ghost_button(ui,None,if self.manual_model {"列表"} else {"手填"},false).clicked(){
+                                                self.manual_model = !self.manual_model;
+                                            }
+                                            if self.models_rx.is_some() {
+                                                ui.spinner();
+                                            } else if ghost_button(ui,None,if has_list {"刷新"}else{"获取列表"},false).clicked() {
+                                                self.fetch_models(true);
+                                            }
+                                        });
                                         ui.end_row();
 
                                         ui.label(egui::RichText::new("轮次上限").size(FONT_SM).color(INK_SUB));
@@ -4716,102 +4949,6 @@ impl PortraitApp {
                                     });
 
                                 ui.add_space(10.0);
-                                // Collapsible Advanced / System Info section (keeps engineering jargon out of primary settings!)
-                                if ghost_button(
-                                    ui,
-                                    None,
-                                    if self.show_advanced_vision {
-                                        "▾ 高级 · 图形引擎与本地视觉加速"
-                                    } else {
-                                        "▸ 高级 · 图形引擎与本地视觉加速"
-                                    },
-                                    false,
-                                )
-                                .clicked()
-                                {
-                                    self.show_advanced_vision = !self.show_advanced_vision;
-                                }
-                                if self.show_advanced_vision {
-                                    ui.add_space(6.0);
-                                    egui::Frame::NONE
-                                        .fill(BG_INPUT)
-                                        .corner_radius(CornerRadius::same(6))
-                                        .inner_margin(Margin::same(10))
-                                        .show(ui, |ui| {
-                                            ui.label(
-                                                egui::RichText::new(format!(
-                                                    "图形后端：{}",
-                                                    self.gpu_backend
-                                                ))
-                                                .size(FONT_XS)
-                                                .color(MUTED),
-                                            );
-                                            ui.add_space(4.0);
-                                            let dll_st = if self.onnx_status.runtime_dll_found {
-                                                format!("ONNX 运行时已就绪 · 后端：{}", onnx_active_provider())
-                                            } else {
-                                                "内置零依赖视觉引擎运行中（可选放入 onnxruntime.dll + ONNX 模型加速）"
-                                                    .to_string()
-                                            };
-                                            ui.label(
-                                                egui::RichText::new(dll_st)
-                                                    .size(FONT_XS)
-                                                    .color(if self.onnx_status.runtime_dll_found {
-                                                        OK
-                                                    } else {
-                                                        MUTED
-                                                    }),
-                                            );
-                                            ui.add_space(4.0);
-                                            ui.label(
-                                                egui::RichText::new(format!(
-                                                    "模型目录：{}",
-                                                    self.onnx_status.models_dir.display()
-                                                ))
-                                                .size(FONT_XS)
-                                                .color(MUTED),
-                                            );
-                                            ui.add_space(4.0);
-                                            ui.horizontal_wrapped(|ui| {
-                                                let tag = |ok: bool, name: &str| {
-                                                    format!("{}{name}", if ok { "✓" } else { "○" })
-                                                };
-                                                ui.label(
-                                                    egui::RichText::new(format!(
-                                                        "{}  {}  {}",
-                                                        tag(self.onnx_status.depth_model, "depth.onnx"),
-                                                        tag(self.onnx_status.seg_model, "seg.onnx"),
-                                                        tag(self.onnx_status.lama_model, "lama.onnx"),
-                                                    ))
-                                                    .font(FontId::monospace(FONT_XS))
-                                                    .color(MUTED),
-                                                );
-                                                if ghost_button(ui, None, "打开模型目录", false)
-                                                    .clicked()
-                                                {
-                                                    let _ = std::fs::create_dir_all(
-                                                        &self.onnx_status.models_dir,
-                                                    );
-                                                    open_in_explorer(&self.onnx_status.models_dir);
-                                                }
-                                                if ghost_button(ui, None, "重新扫描", false).clicked()
-                                                {
-                                                    self.onnx_status =
-                                                        OnnxPackStatus::scan(&self.catalog.root_dir);
-                                                    self.reupload_inpainted_async(frame);
-                                                }
-                                            });
-                                            if let Some(err) = onnx_last_error() {
-                                                ui.add_space(4.0);
-                                                ui.label(
-                                                    egui::RichText::new(format!("最近推理告警：{err}"))
-                                                        .size(FONT_XS)
-                                                        .color(ERR),
-                                                );
-                                            }
-                                        });
-                                }
-
                                 if !self.settings_status.0.is_empty() {
                                     ui.add_space(10.0);
                                     let (ref msg, is_err) = self.settings_status;
@@ -4846,6 +4983,7 @@ impl PortraitApp {
                                 let _ = self.catalog.del_setting("direct_config");
                                 self.provider_cfg.enabled = false;
                                 self.has_saved_key = false;
+                                self.reset_models(false);
                                 self.draft_key_input.clear();
                                 self.consented_scopes.clear();
                                 self.settings_status = ("已清除本地密钥与模型配置".into(), false);
@@ -5109,7 +5247,7 @@ impl PortraitApp {
                                     .clicked()
                                 {
                                     if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                                        self.start_export(dir);
+                                        self.start_export(ctx, dir, None);
                                         self.show_export = false;
                                     }
                                 }

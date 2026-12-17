@@ -1,13 +1,14 @@
-use crate::image_io::{
-    decode_photo, encode_jpeg_bytes, is_raw_path, is_supported_path, read_exif, sha256_file,
-    PhotoMeta,
-};
+pub mod import;
+pub mod chat;
+
+use crate::image_io::{sha256_file, PhotoMeta};
 use crate::recipe::{merge_preserving_locks, Recipe};
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use walkdir::WalkDir;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -51,19 +52,78 @@ pub struct PhotoRecord {
 impl PhotoRecord {
     /// True source file path on disk (strips `#vc_<id>` suffix on virtual copies).
     pub fn disk_path(&self) -> &Path {
-        match self.path.split_once("#vc_") {
-            Some((real, _)) => Path::new(real),
-            None => Path::new(&self.path),
+        if self.parent_id.is_some() {
+            if let Some((real, _)) = self.path.rsplit_once("#vc_") {
+                return Path::new(real);
+            }
         }
+        Path::new(&self.path)
+    }
+}
+
+// Library rendering never needs a full recipe, edit history or EXIF for every row.
+#[derive(Debug)]
+pub struct LibraryItem {
+    pub id: i64,
+    pub path: String,
+    pub name: String,
+    pub folder: String,
+    pub hash: String,
+    pub raw: bool,
+    pub stars: u8,
+    pub flag: i8,
+    pub color_label: String,
+    pub tags: String,
+    pub scene: String,
+    pub state: String,
+    pub review: String,
+    pub rev: i64,
+    pub mtime: i64,
+    pub cull_score: f32,
+    pub cull_note: String,
+    pub embed: Vec<f32>,
+    pub copy_name: String,
+}
+
+impl LibraryItem {
+    pub fn disk_path(&self) -> &Path {
+        Path::new(&self.path)
     }
 
-    /// Cache key for live-edited thumbnails (changes whenever `rev` changes so UI hot-reloads!).
+    /// Called only on the bounded preview worker, never by the folder scanner.
+    pub fn load_thumb(&self, dir: &Path) -> Result<image::RgbaImage> {
+        if self.rev > 0 {
+            let path = edited_cache_path(dir, self.id, self.rev, &self.hash);
+            if let Ok(img) = image::open(path) {
+                return Ok(img.into_rgba8());
+            }
+        }
+        let path = dir.join(format!("{}.jpg", self.hash));
+        if let Ok(img) = image::open(&path) {
+            return Ok(img.into_rgba8());
+        }
+        let rgba = crate::image_io::library_preview(self.disk_path(), 360)?;
+        // A cache failure must not prevent browsing (e.g. a full system disk).
+        if let Ok(bytes) = crate::image_io::encode_jpeg_bytes(&rgba, rgba.width(), rgba.height(), 84) {
+            let _ = std::fs::write(path, bytes);
+        }
+        Ok(rgba)
+    }
+
     pub fn thumb_key(&self) -> String {
         if self.rev > 0 {
-            format!("ed_{}_{}", self.id, self.rev)
+            format!("ed_{}_{}_{}", self.id, self.rev, self.hash)
         } else {
             self.hash.clone()
         }
+    }
+}
+
+fn edited_cache_path(dir: &Path, id: i64, rev: i64, hash: &str) -> PathBuf {
+    if hash.starts_with("idx_") {
+        dir.join(format!("ed_{id}_{rev}_{hash}.jpg"))
+    } else {
+        dir.join(format!("ed_{id}_{rev}.jpg"))
     }
 }
 
@@ -293,6 +353,9 @@ pub fn normalize_catalog_path(path: &Path) -> PathBuf {
     #[cfg(windows)]
     {
         let s = abs.to_string_lossy();
+        if let Some(network_path) = s.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{network_path}"));
+        }
         if let Some(stripped) = s.strip_prefix(r"\\?\") {
             return PathBuf::from(stripped);
         }
@@ -321,6 +384,11 @@ impl Catalog {
                 k TEXT PRIMARY KEY,
                 v TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS chat_sessions(
+                id TEXT PRIMARY KEY, title TEXT NOT NULL, photo INTEGER,
+                updated INTEGER NOT NULL, pinned INTEGER NOT NULL DEFAULT 0, body TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_chat_photo ON chat_sessions(photo,updated DESC);
             CREATE TABLE IF NOT EXISTS photos(
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 path TEXT UNIQUE NOT NULL COLLATE NOCASE,
@@ -440,34 +508,15 @@ impl Catalog {
         Ok(())
     }
 
-    pub fn thumb_path(&self, hash: &str) -> PathBuf {
-        self.thumb_dir.join(format!("{hash}.jpg"))
-    }
-
-    pub fn edited_thumb_path(&self, id: i64, rev: i64) -> PathBuf {
-        self.thumb_dir.join(format!("ed_{id}_{rev}.jpg"))
-    }
-
-    /// Return the best available thumbnail path (edited render if present, else base decoded thumb).
-    pub fn thumb_file_for(&self, photo: &PhotoRecord) -> PathBuf {
-        if photo.rev > 0 {
-            let ed = self.edited_thumb_path(photo.id, photo.rev);
-            if ed.exists() {
-                return ed;
-            }
-        }
-        self.thumb_path(&photo.hash)
-    }
-
-    pub fn save_edited_thumb(&self, id: i64, rev: i64, jpg_bytes: &[u8]) {
-        if rev <= 0 {
+    pub fn save_edited_thumb(&self, photo: &PhotoRecord, jpg_bytes: &[u8]) {
+        if photo.rev <= 0 {
             return;
         }
-        let path = self.edited_thumb_path(id, rev);
-        let _ = std::fs::write(&path, jpg_bytes);
-        // Clean previous rev thumb to avoid disk buildup
-        if rev > 1 {
-            let _ = std::fs::remove_file(self.edited_thumb_path(id, rev - 1));
+        let path = edited_cache_path(&self.thumb_dir, photo.id, photo.rev, &photo.hash);
+        if std::fs::write(path, jpg_bytes).is_ok() && photo.rev > 1 {
+            let _ = std::fs::remove_file(edited_cache_path(
+                &self.thumb_dir, photo.id, photo.rev - 1, &photo.hash,
+            ));
         }
     }
 
@@ -507,7 +556,9 @@ impl Catalog {
         let sc = Self::sidecar_path(disk_path);
         let text = std::fs::read_to_string(&sc).ok()?;
         let v: serde_json::Value = serde_json::from_str(&text).ok()?;
-        let recipe: Recipe = serde_json::from_value(v.get("recipe")?.clone()).ok()?;
+        let mut recipe: Recipe = serde_json::from_value(v.get("recipe")?.clone()).ok()?;
+        // Imported files never grant access to other photos in this catalog.
+        recipe.stack=None;
         let stars = v.get("stars").and_then(|x| x.as_u64()).unwrap_or(0) as u8;
         let flag = v.get("flag").and_then(|x| x.as_i64()).unwrap_or(0) as i8;
         let color_label = v
@@ -518,179 +569,52 @@ impl Catalog {
         Some((recipe, stars, flag, color_label))
     }
 
-    /// Scan a folder or single file incrementally, indexing photos and generating 360px thumbnails.
-    pub fn import_path(&self, target: &Path) -> Result<(usize, usize)> {
-        let mut added = 0usize;
-        let mut failed = 0usize;
-        let norm_root = normalize_catalog_path(&self.root_dir);
-        let walker: Box<dyn Iterator<Item = PathBuf>> = if target.is_file() {
-            Box::new(std::iter::once(target.to_path_buf()))
-        } else {
-            Box::new(
-                WalkDir::new(target)
-                    .follow_links(false)
-                    .into_iter()
-                    .filter_map(|e| e.ok())
-                    .filter(|e| e.file_type().is_file())
-                    .map(|e| e.into_path()),
-            )
-        };
-        for p in walker {
-            if !is_supported_path(&p) {
-                continue;
-            }
-            let norm_p = normalize_catalog_path(&p);
-            if norm_p.starts_with(&norm_root) {
-                continue;
-            }
-            match self.index_file(&norm_p) {
-                Ok(true) => added += 1,
-                Ok(false) => {}
-                Err(_) => failed += 1,
-            }
-        }
-        Ok((added, failed))
+    #[cfg(test)]
+    fn import_path(&self, target: &Path) -> Result<(usize, usize)> {
+        import::import_one(&self.root_dir, target)
     }
 
-    pub fn index_file(&self, path: &Path) -> Result<bool> {
-        let norm_path = normalize_catalog_path(path);
-        let md = std::fs::metadata(&norm_path)?;
-        let size = md.len() as i64;
-        let mtime = md
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        let path_str = norm_path.to_string_lossy().to_string();
+    pub fn record_decode(&self, id: i64, hash: &str, width: u32, height: u32, meta: &PhotoMeta) -> Result<()> {
+        self.conn.execute(
+            "UPDATE photos SET width=?1,height=?2,meta=?3
+             WHERE hash=?4 AND (id=?5 OR parent_id=?5) AND (width=0 OR height=0)",
+            params![width, height, serde_json::to_string(meta)?, hash, id],
+        )?;
+        Ok(())
+    }
 
-        // Case-insensitive lookup on Windows NTFS so drive/casing differences never create duplicates.
-        let existing: Option<(i64, i64, i64, String, String)> = self
-            .conn
-            .query_row(
-                "SELECT id, size, mtime, hash, path FROM photos WHERE path=?1 COLLATE NOCASE",
-                [&path_str],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-            )
-            .optional()?;
-        if let Some((_, old_size, old_mtime, old_hash, _)) = &existing {
-            if *old_size == size && *old_mtime == mtime && self.thumb_path(old_hash).exists() {
-                return Ok(false);
+    pub fn library_items(&self) -> Result<Vec<Arc<LibraryItem>>> {
+        Self::query_library(&self.conn)
+    }
+
+    pub fn read_library(root: &Path) -> Result<Vec<Arc<LibraryItem>>> {
+        let db = Connection::open_with_flags(
+            root.join("catalog.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        Self::query_library(&db)
+    }
+
+    fn query_library(db: &Connection) -> Result<Vec<Arc<LibraryItem>>> {
+        let mut stmt = db.prepare(
+            "SELECT id,path,name,folder,hash,raw,stars,flag,color_label,tags,scene,state,
+                    review,rev,mtime,cull_score,cull_note,embed,copy_name,parent_id
+             FROM photos ORDER BY folder COLLATE NOCASE,name COLLATE NOCASE,id"
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let mut path: String = r.get(1)?;
+            if r.get::<_, Option<i64>>(19)?.is_some() {
+                if let Some(pos) = path.rfind("#vc_") { path.truncate(pos); }
             }
-        }
-
-        let hash = sha256_file(&norm_path)?;
-        let meta = read_exif(&norm_path);
-        let decoded = decode_photo(&norm_path, Some(360))?;
-        // Store the TRUE oriented full-resolution dimensions (never the 360px thumb size!).
-        let full_dims = (decoded.orig_width, decoded.orig_height);
-
-        let srgb8 = decoded.to_srgb_rgba8();
-        let tp = self.thumb_path(&hash);
-        if !tp.exists() {
-            let jpg = encode_jpeg_bytes(&srgb8, decoded.width, decoded.height, 84)?;
-            let _ = std::fs::write(&tp, jpg);
-        }
-        // Auto-compute compact 24-dim visual semantic descriptor during import so Semantic Search works out-of-the-box!
-        let vmaps = crate::vision::compute_vision_maps(&decoded, None);
-        let embed_vec =
-            crate::vision::compute_visual_embedding(&srgb8, decoded.width, decoded.height, &vmaps);
-        let embed_json = serde_json::to_string(&embed_vec).unwrap_or_else(|_| "[]".into());
-
-        let name = norm_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("photo")
-            .to_string();
-        let folder = norm_path
-            .parent()
-            .map(|d| d.to_string_lossy().to_string())
-            .unwrap_or_default();
-        let scene = norm_path
-            .parent()
-            .and_then(|d| d.file_name())
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_string();
-        let meta_json = serde_json::to_string(&meta)?;
-        let is_raw = if is_raw_path(&norm_path) { 1i64 } else { 0i64 };
-
-        let sidecar = Self::read_sidecar(&norm_path);
-        let (init_recipe, init_stars, init_flag, init_label, init_rev) = match sidecar {
-            Some((r, st, fl, cl)) => (
-                serde_json::to_string(&r).unwrap_or_else(|_| "{}".into()),
-                st as i64,
-                fl as i64,
-                cl,
-                if r != Recipe::default() { 1i64 } else { 0i64 },
-            ),
-            None => ("{}".into(), 0i64, 0i64, String::new(), 0i64),
-        };
-
-        if let Some((existing_id, _, _, _, _)) = existing {
-            self.conn.execute(
-                "UPDATE photos SET path=?1, name=?2, folder=?3, hash=?4, size=?5, mtime=?6,
-                 width=?7, height=?8, raw=?9, meta=?10, embed=?11, issue='' WHERE id=?12",
-                params![
-                    path_str,
-                    name,
-                    folder,
-                    hash,
-                    size,
-                    mtime,
-                    full_dims.0 as i64,
-                    full_dims.1 as i64,
-                    is_raw,
-                    meta_json,
-                    embed_json,
-                    existing_id
-                ],
-            )?;
-        } else {
-            self.conn.execute(
-                "INSERT INTO photos(path,name,folder,hash,size,mtime,width,height,raw,scene,meta,recipe,stars,flag,color_label,rev,embed)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
-                params![
-                    path_str,
-                    name,
-                    folder,
-                    hash,
-                    size,
-                    mtime,
-                    full_dims.0 as i64,
-                    full_dims.1 as i64,
-                    is_raw,
-                    scene,
-                    meta_json,
-                    init_recipe,
-                    init_stars,
-                    init_flag,
-                    init_label,
-                    init_rev,
-                    embed_json
-                ],
-            )?;
-            // If imported from a non-default .plab.json sidecar, seed a baseline history row so Undo never wipes it!
-            if init_rev > 0 {
-                let new_pid = self.conn.last_insert_rowid();
-                let now = chrono::Utc::now().timestamp_millis();
-                if self
-                    .conn
-                    .execute(
-                        "INSERT INTO history(pid,prev,label,recipe,batch_id,created) VALUES(?1,0,'导入配方',?2,NULL,?3)",
-                        params![new_pid, init_recipe, now],
-                    )
-                    .is_ok()
-                {
-                    let base_cursor = self.conn.last_insert_rowid();
-                    let _ = self.conn.execute(
-                        "UPDATE photos SET cursor=?1 WHERE id=?2",
-                        params![base_cursor, new_pid],
-                    );
-                }
-            }
-        }
-        Ok(true)
+            let embed = r.get_ref(17)?.as_str().unwrap_or("[]");
+            Ok(Arc::new(LibraryItem {
+                id: r.get(0)?, path, name: r.get(2)?, folder: r.get(3)?, hash: r.get(4)?,
+                raw: r.get(5)?, stars: r.get(6)?, flag: r.get(7)?, color_label: r.get(8)?,
+                tags: r.get(9)?, scene: r.get(10)?, state: r.get(11)?, review: r.get(12)?,
+                rev: r.get(13)?, mtime: r.get(14)?, cull_score: r.get(15)?, cull_note: r.get(16)?,
+                embed: serde_json::from_str(embed).unwrap_or_default(), copy_name: r.get(18)?,
+            }))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     fn map_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PhotoRecord> {
@@ -752,7 +676,10 @@ impl Catalog {
     }
 
     pub fn list_folders(&self) -> Result<Vec<FolderSummary>> {
-        let photos = self.list_photos()?;
+        Ok(Self::summarize_folders(&self.library_items()?))
+    }
+
+    pub fn summarize_folders(photos: &[Arc<LibraryItem>]) -> Vec<FolderSummary> {
         let mut map: HashMap<String, FolderSummary> = HashMap::new();
         for p in photos {
             let key = p.folder.to_lowercase();
@@ -780,7 +707,7 @@ impl Catalog {
         }
         let mut out: Vec<FolderSummary> = map.into_values().collect();
         out.sort_by(|a, b| b.total.cmp(&a.total).then_with(|| a.folder.cmp(&b.folder)));
-        Ok(out)
+        out
     }
 
     pub fn save_recipe(
@@ -1502,7 +1429,8 @@ mod tests {
         assert_eq!((added, failed), (2, 0));
         let list = cat.list_photos().unwrap();
         assert_eq!(list.len(), 2);
-        assert_eq!((list[0].width, list[0].height), (64, 48));
+        assert_eq!((list[0].width, list[0].height), (0, 0));
+        assert_eq!(std::fs::read_dir(&cat.thumb_dir).unwrap().count(), 0);
 
         let mut r1 = Recipe::default();
         r1.tone.exposure = 0.6;
@@ -1563,7 +1491,7 @@ mod tests {
     }
 
     #[test]
-    fn ai_protection_lock_rev_invariance_embed_import_and_scene_taste_work() {
+    fn ai_protection_lock_rev_invariance_deferred_embed_and_scene_taste_work() {
         let tmp = std::env::temp_dir().join(format!("pl-cat2-{}", uuid::Uuid::new_v4()));
         let photo_dir = tmp.join("Portraits");
         std::fs::create_dir_all(&photo_dir).unwrap();
@@ -1573,8 +1501,7 @@ mod tests {
         let mut cat = Catalog::open(tmp.join("db")).unwrap();
         cat.import_path(&photo_dir).unwrap();
         let p = cat.list_photos().unwrap().into_iter().next().unwrap();
-        // Auto-computed 24-dim semantic visual embedding on import!
-        assert_eq!(p.embed.len(), 24, "index_file must auto-populate 24-dim embed");
+        assert!(p.embed.is_empty(), "indexing must not run vision analysis");
 
         // AI saves recipe in batch "b_ai"
         let mut r_ai = Recipe::default();

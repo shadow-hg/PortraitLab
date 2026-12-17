@@ -6,6 +6,17 @@ The Windows release archive includes `DEPENDENCIES.txt` with the Rust dependency
 
 To rebuild with a modified RAW decoder, download the matching [PortraitLab source](https://github.com/shadow-hg/PortraitLab/releases), unpack the `rawler` archive, and add a `[patch.crates-io]` section to `native/Cargo.toml` with `rawler = { path = "path/to/rawler-0.8.0" }`. From `native`, run `cargo build --release` with the Windows MSVC toolchain. Cargo updates the local lockfile for this path override.
 
+## Optional local models
+
+These files are fetched from upstream on request. They are outside the portable archive and have separate terms. Check upstream terms for the intended use, especially when working commercially.
+
+- [ONNX Runtime 1.22.1](https://pypi.org/project/onnxruntime/1.22.1/) and [Microsoft license](https://github.com/microsoft/onnxruntime/blob/v1.22.1/LICENSE). The app extracts only the Windows x64 runtime DLL from the verified wheel.
+- [OpenCV Zoo YuNet](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet) and [BiSeNet ResNet-18](https://github.com/yakhyo/face-parsing). The parsing weights use [CelebAMask-HQ](https://github.com/switchablenorms/CelebAMask-HQ). Observe the non-commercial research restriction for these weights.
+- [SegFormer B0 Clothes ONNX](https://huggingface.co/Xenova/segformer_b0_clothes) and [upstream model](https://huggingface.co/mattmdjaga/segformer_b0_clothes).
+- [U²-Net P](https://github.com/xuebinqin/U-2-Net) via [rembg](https://github.com/danielgatis/rembg).
+- [Depth Anything V2 Small ONNX](https://huggingface.co/onnx-community/depth-anything-v2-small) and [upstream model](https://huggingface.co/depth-anything/Depth-Anything-V2-Small).
+- [LaMa FP32 ONNX](https://huggingface.co/Carve/LaMa-ONNX) and [upstream project](https://github.com/advimman/lama).
+
 ## 1. EmulsionPresets
 - Source: https://github.com/peva3/EmulsionPresets
 - License: MIT License
