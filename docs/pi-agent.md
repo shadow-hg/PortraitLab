@@ -4,10 +4,10 @@
 
 | 上游 | 原生实现及约束 |
 | --- | --- |
-| [agent-loop.ts](https://github.com/earendil-works/pi/blob/e9ff3d641785c9789712e90a2202f6f571f595eb/packages/agent/src/agent-loop.ts) 中的 runLoop、prepareNextTurn、executeToolCallsSequential | [harness.rs](../native/src/harness.rs) 按序执行，下一轮开始前取出纠偏，刷新当前照片上下文。工具权限收窄时重建声明与校验器。编辑共用一份草稿，调用顺序会改变结果。 |
+| [agent-loop.ts](https://github.com/earendil-works/pi/blob/e9ff3d641785c9789712e90a2202f6f571f595eb/packages/agent/src/agent-loop.ts) 中的 runLoop、prepareNextTurn、executeToolCallsSequential | [harness.rs](../native/src/harness.rs) 按序执行，下一轮开始前读取用户补充的要求，刷新当前照片上下文。工具权限收窄时重建声明与校验器。编辑共用一份草稿，调用顺序会改变结果。 |
 | prepareToolCall 及 [validateToolCall](https://github.com/earendil-works/pi/blob/e9ff3d641785c9789712e90a2202f6f571f595eb/packages/ai/src/utils/validation.ts) | [harness/pi.rs](../native/src/harness/pi.rs) 从实际授权的工具表查找，再用 jsonschema 检查参数。不自动把字符串转为照片 ID。参数校验与执行前的状态、版本、锁定检查相互独立。 |
 | failToolCallsFromTruncatedMessage 和 [各协议的结束原因映射](https://github.com/earendil-works/pi/tree/e9ff3d641785c9789712e90a2202f6f571f595eb/packages/ai/src/api) | [llm.rs](../native/src/llm.rs) 分别处理 OpenAI Completions、Responses、Anthropic 和 Google 的结束事件。遇到截断、过滤、缺少明确终止、空回复、工具参数残缺时，阻止该轮执行和自动保存。 |
-| Pi 的工具可用性、错误结果和中止信号 | [ui/safety.rs](../native/src/ui/safety.rs) 和 worker 共用权限。点评只提供读取工具，预览只改当前草稿。实际的 GPU 计算、脸部区域、目录范围、批次历史及授权属于应用逻辑。 |
+| Pi 的工具可用性、错误结果和中止信号 | [ui/safety.rs](../native/src/ui/safety.rs) 与后台任务共用权限设置。点评只提供读取工具，预览只改当前草稿。照片处理、人脸分区、目录范围、批次历史及授权均由 PortraitLab 管理。 |
 
 照片处理有额外限制。换片失败后，同批后续写操作被跳过。切换成功后要让模型先看到目标照片。单张草稿的自动保存要求模型收到最近一次预览并正常结束。这里能检查的是消息传递和终止条件，无法证明模型主观上正确判断了照片。已授权的批量同步逐张写入，停止时已经完成的照片可按批撤销。远端工具错误只包含错误码和照片 ID，本机保留详细诊断。用户自己的提示、文件名、末级目录名及会话仍可能包含隐私信息。
 

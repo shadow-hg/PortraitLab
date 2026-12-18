@@ -1724,7 +1724,7 @@ fn show_viewport(
                                     }
                                     CanvasTool::AiRoi => {
                                         ui.label(
-                                            egui::RichText::new("在画布拖拽框选区域，右侧 AI 将聚焦该区域精准修改 · Esc 退出")
+                                            egui::RichText::new("拖动框选区域，再告诉 AI 想怎么修 · Esc 退出")
                                                 .size(FONT_SM)
                                                 .color(INK_SUB),
                                         );
@@ -1742,7 +1742,7 @@ fn show_viewport(
             let txt = if app.inpaint_busy {
                 "正在后台计算智能消除…"
             } else {
-                "快显预览 · 正在后台全精度线性解码…"
+                "正在显示预览，后台载入原片…"
             };
             let gal = ui
                 .painter()
@@ -2036,7 +2036,7 @@ fn show_viewport(
                         _ => "暗灰",
                     };
                     if ghost_button(ui, None, bg_lbl, false)
-                        .on_hover_text("切换画布打样底色（ISO-3664 18%中性灰 / 浅灰 / 暗灰 / 深黑）")
+                        .on_hover_text("切换画布背景（中性灰 / 浅灰 / 暗灰 / 深黑）")
                         .clicked()
                     {
                         app.stage_bg = (app.stage_bg + 1) % 4;
@@ -4604,9 +4604,9 @@ fn show_chat_panel(
                     } else {
                         ui.label(
                             egui::RichText::new(if app.workspace_mode {
-                                    "多张协作中"
+                                    "多张照片"
                             } else {
-                                "当前照片精修中"
+                                "当前照片"
                             })
                             .font(bold_font(FONT_SM))
                             .color(ACCENT),
@@ -4986,7 +4986,7 @@ fn show_chat_panel(
                                                 .inner_margin(Margin::symmetric(9, 5))
                                                 .show(ui, |ui| {
                                                     ui.label(
-                                                        egui::RichText::new(format!("实时纠偏 · {}", entry.text))
+                                                        egui::RichText::new(format!("补充要求 · {}", entry.text))
                                                             .size(FONT_XS)
                                                             .color(ACCENT),
                                                     );
@@ -5161,7 +5161,7 @@ fn show_chat_panel(
                             egui::RichText::new(if app.ai_stopping {
                                 "正在中止当前任务…"
                             } else {
-                                "AI 正在看图并实时调色…"
+                                "AI 正在处理请求…"
                             })
                             .size(FONT_SM)
                             .color(if app.ai_stopping { WARN } else { ACCENT }),
@@ -5199,10 +5199,10 @@ fn show_chat_panel(
                                             .hint_text(if app.ai_stopping {
                                                 "正在中止任务…"
                                             } else {
-                                                "运行中随时纠偏（Enter 发送）…"
+                                                "随时补充要求（Enter 发送）…"
                                             }),
                                     );
-                                    let send = ghost_button(ui, None, "纠偏", false).clicked()
+                                    let send = ghost_button(ui, None, "补充", false).clicked()
                                         || (resp.lost_focus()
                                             && ui.input(|i| i.key_pressed(egui::Key::Enter)));
                                     if send && !app.steer_input.trim().is_empty() {
@@ -5228,10 +5228,10 @@ fn show_chat_panel(
                     // Contextual Suggestion Chips ONLY on empty chat!
                     if show_chips {
                         let chips = [
-                            ("分析题材并三方案择优", false),
-                            ("通透风光增强层次", false),
-                            ("自然人像提亮保质感", false),
-                            ("批量精修选中照片", true),
+                            ("试三种色调，选最合适的", false),
+                            ("让风景更通透、更有层次", false),
+                            ("提亮人像，保留肌肤纹理", false),
+                            ("批量精修选中的照片", true),
                         ];
                         let chip_w = (inner_w - 6.0) * 0.5;
                         for pair in chips.chunks(2) {

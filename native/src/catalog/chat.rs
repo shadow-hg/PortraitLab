@@ -69,7 +69,7 @@ impl Session {
             .map(|e| {
                 let label = match e.kind.as_str() {
                     "user" => "我",
-                    "steer" => "纠偏",
+                    "steer" => "补充要求",
                     "commit" => "已应用",
                     "error" => "错误",
                     _ => "AI",

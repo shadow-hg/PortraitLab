@@ -5451,23 +5451,23 @@ impl PortraitApp {
                                                 .desired_width(field_w)
                                                 .desired_rows(2)
                                                 .margin(Margin::symmetric(8, 6))
-                                                .hint_text("例如：风光克制通透不艳俗；人像保留自然肤色与皮肤纹理"),
+                                                .hint_text("例如，风景要通透，色彩别太浓。人像保留自然肤色和肌肤纹理。"),
                                         );
                                         ui.end_row();
 
                                         ui.label(egui::RichText::new("审美记忆").size(FONT_SM).color(INK_SUB));
                                         ui.horizontal_wrapped(|ui| {
                                             let desc = if self.taste_profile.samples == 0 {
-                                                "尚未建立（AI 修图后手动微调并切图/确认将按场景学习偏好）".to_string()
+                                                "暂无记录。AI 修图后，手动微调再切换或确认照片，软件会按场景记录你的偏好。".to_string()
                                             } else if self.taste_profile.samples < 3 {
                                                 format!(
-                                                    "积累中（{}/3 样本后生效，当前 {} 个场景桶）",
+                                                    "已记录 {} 次调整，涉及 {} 种场景。累计 3 次后生效。",
                                                     self.taste_profile.samples,
                                                     self.taste_profile.scenes.len().max(1)
                                                 )
                                             } else {
                                                 format!(
-                                                    "已生效 · {} 样本 / {} 场景（全局 曝光 {:+.2}EV · 反差 {:+.0} · 色温 {:+.0}K）",
+                                                    "已生效 · {} 次调整，{} 种场景（全局偏好 · 曝光 {:+.2} EV · 对比度 {:+.0} · 色温 {:+.0} K）",
                                                     self.taste_profile.samples,
                                                     self.taste_profile.scenes.len().max(1),
                                                     self.taste_profile.exposure_bias,

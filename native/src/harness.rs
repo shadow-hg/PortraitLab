@@ -2841,7 +2841,7 @@ async fn run_harness_loop(req: HarnessRequest, tx: &mpsc::Sender<HarnessEvent>) 
         };
         for st in steers {
             state.policy.restrict(&st);
-            let _ = tx.send(HarnessEvent::Step(format!("收到纠偏: {st}")));
+            let _ = tx.send(HarnessEvent::Step(format!("已收到补充要求 · {st}")));
             messages.push(AgentMsg::User {
                 text: format!("[用户实时纠偏] {st}"),
                 images_b64: Vec::new(),

@@ -253,7 +253,7 @@ impl PortraitApp {
                 ] {
                     if self.workspace_mode && m == Mode::Preview {
                         ui.add_enabled(false, egui::Button::new(label))
-                            .on_disabled_hover_text("出预览仅用于当前照片。多张模式默认只点评。");
+                            .on_disabled_hover_text("仅单张照片支持预览。处理多张照片时，请选择「只点评」或「直接应用」。");
                     } else {
                         ui.selectable_value(&mut policy.mode, m, label);
                     }

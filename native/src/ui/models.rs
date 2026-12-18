@@ -203,7 +203,7 @@ impl PortraitApp {
                 for a in b.files {source_links(ui,a);}
             }
             ui.strong("推理运行库 · Windows x64");
-            ui.small("默认自动配置。完全离线时下载下方 .whl 文件，用解压软件取出 onnxruntime/capi/onnxruntime.dll，放入同一目录。请勿直接改名 .whl。");
+            ui.small("程序默认自动配置运行库。离线安装时，请先在联网设备上下载下方的 .whl 文件，再解压取出 onnxruntime/capi/onnxruntime.dll，复制到本机模型目录。请勿直接修改 .whl 扩展名。");
             source_links(ui,&crate::models::RUNTIME);
             ui.small("只使用可信来源。模型和 DLL 的校验值对应安装后的文件。");
         });
