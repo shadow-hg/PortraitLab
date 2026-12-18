@@ -656,13 +656,24 @@ pub fn nav_tab_sized(
                 Pos2::new(rect.left() + 14.0, rect.bottom() - 1.5),
                 Pos2::new(rect.right() - 14.0, rect.bottom() - 1.5),
             ],
-            Stroke::new(2.0, ACCENT),
+            Stroke::new(2.0_f32, ACCENT),
         );
     }
     resp
 }
 
 /// Clean segmented control (`[ A | B ]`) on a recessed neutral dark track (zero harsh stroke).
+pub fn focus_ring(ui: &Ui, response: &Response) {
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            response.rect,
+            CornerRadius::same(4),
+            Stroke::new(1.5_f32, ACCENT),
+            egui::StrokeKind::Inside,
+        );
+    }
+}
+
 pub fn segmented_control(ui: &mut Ui, options: &[(Option<Icon>, &str)], active: usize) -> Option<usize> {
     let mut clicked = None;
     egui::Frame::NONE
@@ -691,6 +702,16 @@ pub fn segmented_control(ui: &mut Ui, options: &[(Option<Icon>, &str)], active: 
                     if bg != Color32::TRANSPARENT {
                         ui.painter().rect_filled(rect, CornerRadius::same(4), bg);
                     }
+                    if on {
+                        ui.painter().line_segment(
+                            [
+                                rect.left_bottom() + Vec2::new(5., -1.),
+                                rect.right_bottom() - Vec2::new(5., 1.),
+                            ],
+                            Stroke::new(2.0_f32, ACCENT),
+                        );
+                    }
+                    focus_ring(ui, &resp);
                     let mut x = rect.left() + 8.0;
                     if let Some(icon) = ic {
                         paint_icon(
@@ -774,7 +795,7 @@ pub fn ghost_button(ui: &mut Ui, icon: Option<Icon>, label: &str, active: bool) 
         ui.painter().rect_stroke(
             rect,
             CornerRadius::same(6),
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(91, 156, 240, 150)),
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(91, 156, 240, 150)),
             egui::StrokeKind::Inside,
         );
     }
@@ -829,7 +850,7 @@ pub fn icon_button(ui: &mut Ui, icon: Icon, tooltip: &str, active: bool, enabled
             ui.painter().rect_stroke(
                 rect,
                 CornerRadius::same(6),
-                Stroke::new(1.0, Color32::from_rgba_unmultiplied(91, 156, 240, 140)),
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(91, 156, 240, 140)),
                 egui::StrokeKind::Inside,
             );
         }
@@ -960,7 +981,11 @@ pub fn pro_slider_styled(
     };
 
     let row_w = ui.available_width().max(160.0);
-    let row_h = 34.0;
+    let row_h = if ui.ctx().screen_rect().height() < 760. {
+        30.0
+    } else {
+        34.0
+    };
     let (row_rect, _) = ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::hover());
 
     let top_rect = Rect::from_min_max(row_rect.min, Pos2::new(row_rect.right(), row_rect.top() + 17.0));
@@ -1197,7 +1222,7 @@ pub fn pro_slider_styled(
             let tx = x0 + t_def * (x1 - x0);
             p.line_segment(
                 [Pos2::new(tx, cy - 4.0), Pos2::new(tx, cy + 4.0)],
-                Stroke::new(1.0, Color32::from_rgba_unmultiplied(232, 232, 232, 130)),
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(232, 232, 232, 130)),
             );
         }
     } else {
@@ -1206,7 +1231,7 @@ pub fn pro_slider_styled(
             let tx = x0 + t_def * (x1 - x0);
             p.line_segment(
                 [Pos2::new(tx, cy - 3.8), Pos2::new(tx, cy + 3.8)],
-                Stroke::new(1.0, Color32::from_rgb(104, 104, 104)),
+                Stroke::new(1.0_f32, Color32::from_rgb(104, 104, 104)),
             );
         }
         let fx0 = x0 + t_def.min(t_val) * (x1 - x0);
@@ -1237,7 +1262,7 @@ pub fn pro_slider_styled(
             Color32::from_rgb(220, 220, 220)
         },
     );
-    p.circle_stroke(thumb_c, 4.8, Stroke::new(1.0, LINE_DARK));
+    p.circle_stroke(thumb_c, 4.8, Stroke::new(1.0_f32, LINE_DARK));
 }
 
 /// Interactive 2D Color Grading Wheel (Shadows / Midtones / Highlights).
@@ -1301,17 +1326,17 @@ pub fn color_wheel(
         let col = hsv_to_color32(deg, 0.58, 0.72);
         let p0 = center + Vec2::new(a0.cos() * (outer_r - 3.5), -a0.sin() * (outer_r - 3.5));
         let p1 = center + Vec2::new(a1.cos() * (outer_r - 3.5), -a1.sin() * (outer_r - 3.5));
-        p.line_segment([p0, p1], Stroke::new(5.5, col));
+        p.line_segment([p0, p1], Stroke::new(5.5_f32, col));
     }
-    p.circle_stroke(center, inner_r, Stroke::new(1.0, LINE));
-    p.circle_stroke(center, inner_r * 0.5, Stroke::new(1.0, LINE_SUBTLE));
+    p.circle_stroke(center, inner_r, Stroke::new(1.0_f32, LINE));
+    p.circle_stroke(center, inner_r * 0.5, Stroke::new(1.0_f32, LINE_SUBTLE));
     p.line_segment(
         [Pos2::new(center.x - inner_r, center.y), Pos2::new(center.x + inner_r, center.y)],
-        Stroke::new(1.0, LINE_SUBTLE),
+        Stroke::new(1.0_f32, LINE_SUBTLE),
     );
     p.line_segment(
         [Pos2::new(center.x, center.y - inner_r), Pos2::new(center.x, center.y + inner_r)],
-        Stroke::new(1.0, LINE_SUBTLE),
+        Stroke::new(1.0_f32, LINE_SUBTLE),
     );
 
     // Vector line from center to current hue/sat puck
@@ -1324,10 +1349,10 @@ pub fn color_wheel(
         INK_SUB
     };
     if rad > 2.0 {
-        p.line_segment([center, puck], Stroke::new(1.2, puck_col));
+        p.line_segment([center, puck], Stroke::new(1.2_f32, puck_col));
     }
     p.circle_filled(puck, 5.5, puck_col);
-    p.circle_stroke(puck, 5.5, Stroke::new(1.5, Color32::WHITE));
+    p.circle_stroke(puck, 5.5, Stroke::new(1.5_f32, Color32::WHITE));
     let _ = id_salt;
 }
 

@@ -50,6 +50,18 @@ pub struct PhotoRecord {
 }
 
 impl PhotoRecord {
+    pub fn refresh_metadata(&mut self, row: &Self) {
+        if self.id == row.id && self.hash == row.hash {
+            self.stars = row.stars;
+            self.flag = row.flag;
+            self.tags.clone_from(&row.tags);
+            self.state.clone_from(&row.state);
+            self.scene.clone_from(&row.scene);
+            self.locks.clone_from(&row.locks);
+            self.color_label.clone_from(&row.color_label);
+        }
+    }
+
     /// True source file path on disk (strips `#vc_<id>` suffix on virtual copies).
     pub fn disk_path(&self) -> &Path {
         if self.parent_id.is_some() {
@@ -64,6 +76,7 @@ impl PhotoRecord {
 // Library rendering never needs a full recipe, edit history or EXIF for every row.
 #[derive(Debug)]
 pub struct LibraryItem {
+    pub edited: bool,
     pub id: i64,
     pub path: String,
     pub name: String,
@@ -91,12 +104,15 @@ impl LibraryItem {
     }
 
     /// Called only on the bounded preview worker, never by the folder scanner.
+    #[cfg(test)]
     pub fn load_thumb(&self, dir: &Path) -> Result<image::RgbaImage> {
-        if self.rev > 0 {
-            let path = edited_cache_path(dir, self.id, self.rev, &self.hash);
-            if let Ok(img) = image::open(path) {
-                return Ok(img.into_rgba8());
-            }
+        self.load_preview(dir, 0)
+    }
+
+    pub fn load_preview(&self, dir: &Path, models: u8) -> Result<image::RgbaImage> {
+        if self.edited {
+            let path = edited_cache_path(dir, self.id, self.rev, &self.hash, models);
+            return Ok(image::open(path)?.into_rgba8());
         }
         let path = dir.join(format!("{}.jpg", self.hash));
         if let Ok(img) = image::open(&path) {
@@ -111,7 +127,7 @@ impl LibraryItem {
     }
 
     pub fn thumb_key(&self) -> String {
-        if self.rev > 0 {
+        if self.edited {
             format!("ed_{}_{}_{}", self.id, self.rev, self.hash)
         } else {
             self.hash.clone()
@@ -119,12 +135,8 @@ impl LibraryItem {
     }
 }
 
-fn edited_cache_path(dir: &Path, id: i64, rev: i64, hash: &str) -> PathBuf {
-    if hash.starts_with("idx_") {
-        dir.join(format!("ed_{id}_{rev}_{hash}.jpg"))
-    } else {
-        dir.join(format!("ed_{id}_{rev}.jpg"))
-    }
+fn edited_cache_path(dir: &Path, id: i64, rev: i64, hash: &str, models: u8) -> PathBuf {
+    dir.join(format!("edit3_{id}_{rev}_{models}_{hash}.jpg"))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -141,6 +153,7 @@ pub struct PresetRecord {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditActor {
     User,
+    Batch,
     Ai,
 }
 
@@ -222,6 +235,7 @@ pub struct TasteProfile {
 }
 
 impl TasteProfile {
+    #[cfg(test)]
     pub fn record_delta(&mut self, ai_recipe: &Recipe, user_recipe: &Recipe) {
         self.record_delta_for_scene("general", ai_recipe, user_recipe);
     }
@@ -268,6 +282,7 @@ impl TasteProfile {
         self.samples = self.samples.saturating_add(1);
     }
 
+    #[cfg(test)]
     pub fn prompt_summary(&self) -> String {
         self.prompt_summary_for_scene("general")
     }
@@ -441,6 +456,7 @@ impl Catalog {
                 new_cursor INTEGER NOT NULL,
                 prev_recipe TEXT NOT NULL,
                 new_rev INTEGER NOT NULL,
+                dismissed INTEGER NOT NULL DEFAULT 0,
                 created INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY(batch_id, pid)
             );
@@ -461,6 +477,7 @@ CREATE TABLE IF NOT EXISTS fingerprints(cache_key TEXT PRIMARY KEY,digest TEXT N
         )?;
         // Forward-compatible migrations for existing catalog.db
         for alter in [
+            "ALTER TABLE batch_items ADD COLUMN dismissed INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE batch_items ADD COLUMN created INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE photos ADD COLUMN flag INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE photos ADD COLUMN color_label TEXT NOT NULL DEFAULT ''",
@@ -470,6 +487,7 @@ CREATE TABLE IF NOT EXISTS fingerprints(cache_key TEXT PRIMARY KEY,digest TEXT N
             "ALTER TABLE photos ADD COLUMN parent_id INTEGER",
             "ALTER TABLE photos ADD COLUMN copy_name TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE presets ADD COLUMN category TEXT NOT NULL DEFAULT '我的'",
+            "CREATE INDEX IF NOT EXISTS idx_batch_items_pid ON batch_items(pid,new_cursor)",
             "CREATE INDEX IF NOT EXISTS idx_batch_items_created ON batch_items(created DESC)",
             "CREATE INDEX IF NOT EXISTS idx_photos_parent ON photos(parent_id)",
         ] {
@@ -514,14 +532,18 @@ CREATE TABLE IF NOT EXISTS fingerprints(cache_key TEXT PRIMARY KEY,digest TEXT N
         Ok(())
     }
 
-    pub fn save_edited_thumb(&self, photo: &PhotoRecord, jpg_bytes: &[u8]) {
+    pub fn save_edited_thumb(&self, photo: &PhotoRecord, jpg_bytes: &[u8], models: u8) {
         if photo.rev <= 0 {
             return;
         }
-        let path = edited_cache_path(&self.thumb_dir, photo.id, photo.rev, &photo.hash);
+        let path = edited_cache_path(&self.thumb_dir, photo.id, photo.rev, &photo.hash, models);
         if std::fs::write(path, jpg_bytes).is_ok() && photo.rev > 1 {
             let _ = std::fs::remove_file(edited_cache_path(
-                &self.thumb_dir, photo.id, photo.rev - 1, &photo.hash,
+                &self.thumb_dir,
+                photo.id,
+                photo.rev - 1,
+                &photo.hash,
+                models,
             ));
         }
     }
@@ -653,7 +675,7 @@ CREATE TABLE IF NOT EXISTS fingerprints(cache_key TEXT PRIMARY KEY,digest TEXT N
     fn query_library(db: &Connection) -> Result<Vec<Arc<LibraryItem>>> {
         let mut stmt = db.prepare(
             "SELECT id,path,name,folder,hash,raw,stars,flag,color_label,tags,scene,state,
-                    review,rev,mtime,cull_score,cull_note,embed,copy_name,parent_id
+                    review,rev,mtime,cull_score,cull_note,embed,copy_name,parent_id,cursor<>0
              FROM photos WHERE id NOT IN (SELECT pid FROM removed) ORDER BY folder COLLATE NOCASE,name COLLATE NOCASE,id"
         )?;
         let rows = stmt.query_map([], |r| {
@@ -663,6 +685,7 @@ CREATE TABLE IF NOT EXISTS fingerprints(cache_key TEXT PRIMARY KEY,digest TEXT N
             }
             let embed = r.get_ref(17)?.as_str().unwrap_or("[]");
             Ok(Arc::new(LibraryItem {
+                edited: r.get(20)?,
                 id: r.get(0)?, path, name: r.get(2)?, folder: r.get(3)?, hash: r.get(4)?,
                 raw: r.get(5)?, stars: r.get(6)?, flag: r.get(7)?, color_label: r.get(8)?,
                 tags: r.get(9)?, scene: r.get(10)?, state: r.get(11)?, review: r.get(12)?,
@@ -731,10 +754,6 @@ CREATE TABLE IF NOT EXISTS fingerprints(cache_key TEXT PRIMARY KEY,digest TEXT N
             .with_context(|| format!("找不到照片 #{id}"))
     }
 
-    pub fn list_folders(&self) -> Result<Vec<FolderSummary>> {
-        Ok(Self::summarize_folders(&self.library_items()?))
-    }
-
     pub fn summarize_folders(photos: &[Arc<LibraryItem>]) -> Vec<FolderSummary> {
         let mut map: HashMap<String, FolderSummary> = HashMap::new();
         for p in photos {
@@ -748,7 +767,7 @@ CREATE TABLE IF NOT EXISTS fingerprints(cache_key TEXT PRIMARY KEY,digest TEXT N
                 raw: 0,
             });
             entry.total += 1;
-            if p.rev > 0 {
+            if p.edited {
                 entry.edited += 1;
             }
             if p.state == "已确认" {
@@ -800,8 +819,8 @@ CREATE TABLE IF NOT EXISTS fingerprints(cache_key TEXT PRIMARY KEY,digest TEXT N
             )
             .with_context(|| format!("找不到照片 #{id}"))?;
 
-        if actor == EditActor::Ai && (cur_state == "已确认" || cur_state == "跳过") {
-            bail!("照片 #{id} 已标记为「{cur_state}」，受保护不可由 AI 自动改写");
+        if actor != EditActor::User && (cur_state == "已确认" || cur_state == "跳过") {
+            bail!("照片 #{id} 已标记为「{cur_state}」，受保护不可批量改写");
         }
         if cur_rev != expected_rev {
             bail!("照片版本已变化（期望 {expected_rev}，当前 {cur_rev}）");
@@ -823,7 +842,7 @@ CREATE TABLE IF NOT EXISTS fingerprints(cache_key TEXT PRIMARY KEY,digest TEXT N
         )?;
         let new_cursor = tx.last_insert_rowid();
         let new_rev = cur_rev + 1;
-        let preserve_state = i64::from(actor == EditActor::Ai);
+        let preserve_state = i64::from(actor != EditActor::User);
         let changed = tx.execute(
             "UPDATE photos SET rev=?1, recipe=?2, cursor=?3,
              state=CASE WHEN ?4=1 THEN state WHEN state='跳过' THEN state ELSE '' END
@@ -838,7 +857,10 @@ CREATE TABLE IF NOT EXISTS fingerprints(cache_key TEXT PRIMARY KEY,digest TEXT N
                 "INSERT INTO batch_items(batch_id,pid,prev_cursor,new_cursor,prev_recipe,new_rev,created)
                  VALUES(?1,?2,?3,?4,?5,?6,?7)
                  ON CONFLICT(batch_id,pid) DO UPDATE SET
-                   new_cursor=excluded.new_cursor, new_rev=excluded.new_rev, created=excluded.created",
+                   prev_cursor=CASE WHEN new_cursor=?3 THEN prev_cursor ELSE excluded.prev_cursor END,
+                   prev_recipe=CASE WHEN new_cursor=?3 THEN prev_recipe ELSE excluded.prev_recipe END,
+                   new_cursor=excluded.new_cursor, new_rev=excluded.new_rev,
+                   created=excluded.created, dismissed=0",
                 params![bid, id, cur_cursor, new_cursor, prev_json, new_rev, now],
             )?;
         }
@@ -982,32 +1004,51 @@ CREATE TABLE IF NOT EXISTS fingerprints(cache_key TEXT PRIMARY KEY,digest TEXT N
         state: Option<&str>,
         actor: EditActor,
     ) -> Result<PhotoRecord> {
-        let cur = self.get_photo(id)?;
-        if actor == EditActor::Ai && (cur.state == "已确认" || cur.state == "跳过") {
-            bail!("照片 #{id} 已标记为「{}」，受保护不可由 AI 修改标记或状态", cur.state);
-        }
-        if let Some(s) = stars {
-            self.conn.execute(
-                "UPDATE photos SET stars=?1 WHERE id=?2",
-                params![s.min(5) as i64, id],
-            )?;
-        }
-        if let Some(t) = tags {
-            self.conn
-                .execute("UPDATE photos SET tags=?1 WHERE id=?2", params![t, id])?;
-        }
-        if let Some(sc) = scene {
-            self.conn
-                .execute("UPDATE photos SET scene=?1 WHERE id=?2", params![sc, id])?;
+        self.set_meta_checked(id, stars, tags, scene, state, actor, None)
+    }
+
+    pub fn set_meta_checked(
+        &self,
+        id: i64,
+        stars: Option<u8>,
+        tags: Option<&str>,
+        scene: Option<&str>,
+        state: Option<&str>,
+        actor: EditActor,
+        expected: Option<&PhotoRecord>,
+    ) -> Result<PhotoRecord> {
+        if stars.is_some_and(|x| x > 5) {
+            bail!("星级应在 0 至 5 之间");
         }
         if let Some(st) = state {
             if !matches!(st, "" | "已确认" | "跳过") {
                 bail!("不支持的照片状态: {st}");
             }
-            self.conn
-                .execute("UPDATE photos SET state=?1 WHERE id=?2", params![st, id])?;
+        }
+        // One conditional statement prevents partial writes and protection races.
+        let tx = self.conn.unchecked_transaction()?;
+        let count = tx.execute(
+            "UPDATE photos SET stars=COALESCE(?1,stars), tags=COALESCE(?2,tags),
+             scene=COALESCE(?3,scene), state=COALESCE(?4,state)
+             WHERE id=?5 AND (?6 OR state NOT IN ('已确认','跳过'))
+             AND (?7 IS NULL OR (id=?7 AND rev=?8 AND hash=?9))",
+            params![
+                stars,
+                tags,
+                scene,
+                state,
+                id,
+                actor == EditActor::User,
+                expected.map(|p| p.id),
+                expected.map(|p| p.rev),
+                expected.map(|p| &p.hash)
+            ],
+        )?;
+        if count != 1 {
+            bail!("照片 #{id} 不存在、已更新或受保护，未修改标记或状态");
         }
         let updated = self.get_photo(id)?;
+        tx.commit()?;
         if updated.parent_id.is_none() && stars.is_some() {
             self.sync_sidecar(
                 updated.disk_path(),
@@ -1054,10 +1095,20 @@ CREATE TABLE IF NOT EXISTS fingerprints(cache_key TEXT PRIMARY KEY,digest TEXT N
     }
 
     /// Return the most recent AI batch ID persisted in SQLite (survives app restart!).
+    pub fn batch_size(&self, batch: &str) -> usize {
+        self.conn
+            .query_row(
+                "SELECT count(*) FROM batch_items WHERE batch_id=? AND dismissed=0",
+                [batch],
+                |row| row.get(0),
+            )
+            .unwrap_or_default()
+    }
+
     pub fn latest_batch_id(&self) -> Option<String> {
         self.conn
             .query_row(
-                "SELECT batch_id FROM batch_items ORDER BY created DESC, rowid DESC LIMIT 1",
+                "SELECT batch_id FROM batch_items WHERE dismissed=0 ORDER BY created DESC, rowid DESC LIMIT 1",
                 [],
                 |r| r.get(0),
             )
@@ -1072,12 +1123,12 @@ CREATE TABLE IF NOT EXISTS fingerprints(cache_key TEXT PRIMARY KEY,digest TEXT N
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let items: Vec<(i64, String, i64)> = {
+        let items: Vec<(i64, String, i64, i64, i64)> = {
             let mut stmt = tx.prepare(
-                "SELECT pid, prev_recipe, new_rev FROM batch_items WHERE batch_id=?1",
+                "SELECT pid, prev_recipe, new_rev, prev_cursor, new_cursor FROM batch_items WHERE batch_id=?1 AND dismissed=0",
             )?;
             let rows = stmt
-                .query_map([batch_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .query_map([batch_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             rows
         };
@@ -1085,7 +1136,7 @@ CREATE TABLE IF NOT EXISTS fingerprints(cache_key TEXT PRIMARY KEY,digest TEXT N
         let mut skipped = 0usize;
         let mut restored_pids = Vec::new();
 
-        for (pid, prev_recipe_s, batch_rev) in items {
+        for (pid, prev_recipe_s, batch_rev, before, after) in items {
             let row_opt: Option<(i64, i64, String, String, String)> = tx
                 .query_row(
                     "SELECT rev, cursor, state, recipe, locks FROM photos WHERE id=?1",
@@ -1097,29 +1148,53 @@ CREATE TABLE IF NOT EXISTS fingerprints(cache_key TEXT PRIMARY KEY,digest TEXT N
                 skipped += 1;
                 continue;
             };
-            if cur_rev != batch_rev || cur_state == "已确认" || cur_state == "跳过" {
+            if cur_rev != batch_rev
+                || cur_cursor != after
+                || cur_state == "已确认"
+                || cur_state == "跳过"
+            {
                 skipped += 1;
                 continue;
             }
-            let cur_recipe: Recipe = serde_json::from_str(&cur_recipe_s).unwrap_or_default();
-            let prev_recipe: Recipe = serde_json::from_str(&prev_recipe_s).unwrap_or_default();
+            let cur_recipe: Recipe = serde_json::from_str(&cur_recipe_s)?;
+            let prev_recipe: Recipe = serde_json::from_str(&prev_recipe_s)?;
             let locks: Vec<String> = serde_json::from_str(&locks_s).unwrap_or_default();
             let safe = merge_preserving_locks(&cur_recipe, &prev_recipe, &locks);
+            if safe != prev_recipe {
+                skipped += 1;
+                continue;
+            }
             let next_json = serde_json::to_string(&safe)?;
 
             tx.execute(
                 "INSERT INTO history(pid,prev,label,recipe,batch_id,created) VALUES(?1,?2,?3,?4,NULL,?5)",
-                params![pid, cur_cursor, "撤销 AI 批次", next_json, now],
+                params![pid, cur_cursor, "撤销批次", next_json, now],
             )?;
             let new_cursor = tx.last_insert_rowid();
             tx.execute(
                 "UPDATE photos SET rev=?1, recipe=?2, cursor=?3, review='' WHERE id=?4",
                 params![cur_rev + 1, next_json, new_cursor, pid],
             )?;
+            // Only an exact inverse restores the predecessor's eligibility. A manual
+            // change or a partially locked inverse must never bridge this chain.
+            if before != 0 {
+                tx.execute(
+                    "UPDATE batch_items SET new_rev=?, new_cursor=?
+                     WHERE pid=? AND new_cursor=? AND dismissed=0 AND batch_id<>?",
+                    params![cur_rev + 1, new_cursor, pid, before, batch_id],
+                )?;
+            }
+            tx.execute(
+                "DELETE FROM batch_items WHERE batch_id=? AND pid=?",
+                params![batch_id, pid],
+            )?;
             restored += 1;
             restored_pids.push(pid);
         }
-        tx.execute("DELETE FROM batch_items WHERE batch_id=?1", [batch_id])?;
+        tx.execute(
+            "UPDATE batch_items SET dismissed=1 WHERE batch_id=?1",
+            [batch_id],
+        )?;
         tx.commit()?;
         for pid in restored_pids {
             if let Ok(p) = self.get_photo(pid) {
@@ -1196,9 +1271,6 @@ CREATE TABLE IF NOT EXISTS fingerprints(cache_key TEXT PRIMARY KEY,digest TEXT N
         (ok, fail)
     }
 
-    pub fn remove_photo(&self, id: i64) -> Result<()> {
-        self.archive(&[id])
-    }
     pub fn archive(&self, ids: &[i64]) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         let batch = uuid::Uuid::new_v4().to_string();
@@ -1238,6 +1310,40 @@ CREATE TABLE IF NOT EXISTS fingerprints(cache_key TEXT PRIMARY KEY,digest TEXT N
         Ok(())
     }
 
+    pub fn mark_visible(
+        &self,
+        p: &PhotoRecord,
+        stars: Option<u8>,
+        flag: Option<i8>,
+        label: Option<&str>,
+    ) -> Result<bool> {
+        let tx = self.conn.unchecked_transaction()?;
+        let n = tx.execute("UPDATE photos SET stars=COALESCE(?1,stars),flag=COALESCE(?2,flag),color_label=COALESCE(?3,color_label)
+            WHERE id=?4 AND rev=?5 AND hash=?6 AND id NOT IN (SELECT pid FROM removed)
+            AND (stars<>?1 OR flag<>?2 OR color_label<>?3)",
+            params![stars,flag,label,p.id,p.rev,p.hash])?;
+        if flag.is_some() {
+            tx.execute("DELETE FROM cull_undo WHERE pid=?", [p.id])?;
+        }
+        let updated = self.get_photo(p.id)?;
+        anyhow::ensure!(
+            updated.rev == p.rev && updated.hash == p.hash,
+            "照片已更新，请重新选择"
+        );
+        tx.commit()?;
+        if n > 0 && updated.parent_id.is_none() {
+            self.sync_sidecar(
+                updated.disk_path(),
+                &updated.recipe,
+                updated.stars,
+                updated.flag,
+                &updated.color_label,
+            );
+        }
+        Ok(n > 0)
+    }
+
+    #[cfg(test)]
     pub fn set_flag(&self, id: i64, flag: i8) -> Result<PhotoRecord> {
         self.conn
             .execute("DELETE FROM cull_undo WHERE pid=?", [id])?;
@@ -1251,6 +1357,7 @@ CREATE TABLE IF NOT EXISTS fingerprints(cache_key TEXT PRIMARY KEY,digest TEXT N
         Ok(p)
     }
 
+    #[cfg(test)]
     pub fn set_color_label(&self, id: i64, label: &str) -> Result<PhotoRecord> {
         if !matches!(label, "" | "red" | "yellow" | "green" | "blue" | "purple") {
             bail!("不支持的颜色标签: {label}");
@@ -1266,14 +1373,31 @@ CREATE TABLE IF NOT EXISTS fingerprints(cache_key TEXT PRIMARY KEY,digest TEXT N
         Ok(p)
     }
 
-    pub fn suggest_cull(&self, id: i64, score: f32, note: &str, flag: i8) -> Result<()> {
+    pub fn suggest_cull(
+        &self,
+        photo: &PhotoRecord,
+        score: f32,
+        note: &str,
+        flag: i8,
+    ) -> Result<()> {
         let label = match flag {
             1 => "建议留用",
             -1 => "建议淘汰",
             _ => "建议复核",
         };
         let tx = self.conn.unchecked_transaction()?;
-        self.set_cull_info(id, score, &format!("{label} · {note}"), None)?;
+        let id = photo.id;
+        let changed = tx.execute(
+            "UPDATE photos SET cull_score=?,cull_note=? WHERE id=? AND hash=? AND rev=?",
+            params![
+                score,
+                format!("{label} · {note}"),
+                id,
+                photo.hash,
+                photo.rev
+            ],
+        )?;
+        anyhow::ensure!(changed == 1, "选片期间照片 #{id} 已变更，请重新分析");
         tx.execute(
             "INSERT OR REPLACE INTO suggestions SELECT id,?1,hash FROM photos WHERE id=?2",
             params![flag, id],
@@ -1316,6 +1440,7 @@ CREATE TABLE IF NOT EXISTS fingerprints(cache_key TEXT PRIMARY KEY,digest TEXT N
         Ok(ids.len())
     }
 
+    #[cfg(test)]
     pub fn set_cull_info(
         &self,
         id: i64,
@@ -1351,10 +1476,13 @@ CREATE TABLE IF NOT EXISTS fingerprints(cache_key TEXT PRIMARY KEY,digest TEXT N
         Ok(())
     }
 
-    pub fn set_embed(&self, id: i64, embed: &[f32]) -> Result<()> {
+    pub fn set_embed(&self, photo: &PhotoRecord, embed: &[f32]) -> Result<()> {
         let s = serde_json::to_string(embed)?;
-        self.conn
-            .execute("UPDATE photos SET embed=?1 WHERE id=?2", params![s, id])?;
+        let n = self.conn.execute(
+            "UPDATE photos SET embed=? WHERE id=? AND hash=? AND rev=?",
+            params![s, photo.id, photo.hash, photo.rev],
+        )?;
+        anyhow::ensure!(n == 1, "索引期间照片已变更，请重新分析");
         Ok(())
     }
 
@@ -1420,6 +1548,31 @@ CREATE TABLE IF NOT EXISTS fingerprints(cache_key TEXT PRIMARY KEY,digest TEXT N
     }
 
     /// Relink all photos (and their virtual copies) from a moved/renamed folder to `new_folder`.
+    // Historical plans can refer to the original import key after a verified
+    // relink. Never equate two keys based only on their path or file name.
+    pub fn matches_source(&self, row: &PhotoRecord, key: &str) -> bool {
+        row.hash == key
+            || (!row.hash.starts_with("idx_")
+                && self
+                    .conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM fingerprints WHERE cache_key=? AND digest=?)",
+                        params![key, row.hash],
+                        |r| r.get::<_, bool>(0),
+                    )
+                    .unwrap_or(false))
+    }
+
+    pub fn verify_source(&self, row: &PhotoRecord) -> Result<()> {
+        let current = self.get_photo(row.id)?;
+        anyhow::ensure!(
+            current.hash == row.hash && current.path == row.path && current.rev == row.rev,
+            "{} 已变更，请重新选择",
+            row.name
+        );
+        import::verify_disk(row)
+    }
+
     pub fn relink_folder(&self, old_folder: &str, new_folder: &Path) -> Result<usize> {
         let norm_new = normalize_catalog_path(new_folder);
         let new_folder_s = norm_new.to_string_lossy().to_string();
@@ -1464,6 +1617,18 @@ CREATE TABLE IF NOT EXISTS fingerprints(cache_key TEXT PRIMARY KEY,digest TEXT N
             };
             if expected != digest {
                 bail!("同名文件内容不符 · {}，未更改目录", p.name);
+            }
+            if p.hash.starts_with("idx_") {
+                tx.execute(
+                    "INSERT OR IGNORE INTO fingerprints VALUES(?,?)",
+                    params![p.hash, digest],
+                )?;
+                let known: String = tx.query_row(
+                    "SELECT digest FROM fingerprints WHERE cache_key=?",
+                    [&p.hash],
+                    |r| r.get(0),
+                )?;
+                anyhow::ensure!(known == digest, "原片内容已变化，请重新扫描");
             }
             let meta = candidate.metadata()?;
             let mtime = meta

@@ -108,7 +108,7 @@ fn apply_darkroom_theme(ctx: &egui::Context) {
 
     let mut v = egui::Visuals::dark();
     v.window_fill = icons::BG_PANEL;
-    v.window_stroke = egui::Stroke::new(1.0, icons::LINE);
+    v.window_stroke = egui::Stroke::new(1.0_f32, icons::LINE);
     v.window_corner_radius = egui::CornerRadius::same(10);
     v.window_shadow = egui::epaint::Shadow {
         offset: [0, 14],
@@ -121,32 +121,32 @@ fn apply_darkroom_theme(ctx: &egui::Context) {
     v.extreme_bg_color = icons::BG_INPUT;
     v.override_text_color = Some(icons::INK);
     v.selection.bg_fill = icons::ACCENT_BG;
-    v.selection.stroke = egui::Stroke::new(1.0, icons::ACCENT);
+    v.selection.stroke = egui::Stroke::new(1.0_f32, icons::ACCENT);
 
     // Elevation-based neutral surfaces (zero wireframe clutter on resting controls)
     v.widgets.noninteractive.bg_fill = icons::BG_PANEL;
-    v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, icons::LINE_SUBTLE);
-    v.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, icons::INK_SUB);
+    v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, icons::LINE_SUBTLE);
+    v.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, icons::INK_SUB);
     v.widgets.noninteractive.corner_radius = egui::CornerRadius::same(6);
 
     v.widgets.inactive.bg_fill = icons::BG_CARD;
     v.widgets.inactive.bg_stroke = egui::Stroke::NONE;
-    v.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, icons::INK);
+    v.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, icons::INK);
     v.widgets.inactive.corner_radius = egui::CornerRadius::same(6);
 
     v.widgets.hovered.bg_fill = icons::BG_HOVER;
-    v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(76, 76, 76));
-    v.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
+    v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(76, 76, 76));
+    v.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, egui::Color32::WHITE);
     v.widgets.hovered.corner_radius = egui::CornerRadius::same(6);
 
     v.widgets.active.bg_fill = icons::SEL_BG;
-    v.widgets.active.bg_stroke = egui::Stroke::new(1.0, icons::ACCENT);
-    v.widgets.active.fg_stroke = egui::Stroke::new(1.0, icons::SEL_TEXT);
+    v.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, icons::ACCENT);
+    v.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, icons::SEL_TEXT);
     v.widgets.active.corner_radius = egui::CornerRadius::same(6);
 
     v.widgets.open.bg_fill = icons::BG_CARD;
-    v.widgets.open.bg_stroke = egui::Stroke::new(1.0, icons::ACCENT);
-    v.widgets.open.fg_stroke = egui::Stroke::new(1.0, icons::INK);
+    v.widgets.open.bg_stroke = egui::Stroke::new(1.0_f32, icons::ACCENT);
+    v.widgets.open.fg_stroke = egui::Stroke::new(1.0_f32, icons::INK);
     v.widgets.open.corner_radius = egui::CornerRadius::same(6);
 
     style.visuals = v;

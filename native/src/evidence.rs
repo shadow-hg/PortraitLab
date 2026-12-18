@@ -166,9 +166,16 @@ fn selection_and_export() -> Result<()> {
     let masks = compute_vision_maps(&pair, Some(&pack));
     println!("Combined photo detected {} faces", masks.stats.face_count);
     ensure!(masks.stats.face_count == 2);
+    // Match the editor and AI tool. Detector order must never substitute for
+    // binding the actual face, even in this two-person integration test.
+    let mut base_recipe = Recipe::default();
+    let slot = base_recipe
+        .effects
+        .bind_face(2, &masks.face_bounds)
+        .ok_or_else(|| anyhow::anyhow!("Missing second face"))?;
     let (recipe, _) = apply_adjust(
-        &Recipe::default(),
-        &serde_json::json!({"face_id":2,"fill_light":55,"region":"global","skin_smooth":28}),
+        &base_recipe,
+        &serde_json::json!({"face_id":slot,"fill_light":55,"region":"global","skin_smooth":28}),
         &[],
     )?;
     let render = |r: &Recipe| {

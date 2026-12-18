@@ -23,6 +23,8 @@ pub struct ChatHeader {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Session {
+    #[serde(default)]
+    pub service: String,
     pub id: String,
     pub title: String,
     pub photo: Option<i64>,
@@ -45,6 +47,7 @@ fn excerpt(text: &str, limit: usize) -> String {
 impl Session {
     pub fn new(photo: Option<i64>) -> Self {
         Self {
+            service: String::new(),
             id: uuid::Uuid::new_v4().to_string(),
             title: String::new(),
             photo,
@@ -53,6 +56,28 @@ impl Session {
             through: 0,
             saved_len: 0,
         }
+    }
+
+    // Legacy sessions have no verified destination. Require the same explicit
+    // opt-in as switching providers, even after an application restart.
+    pub fn foreign_to(&self, service: &str) -> bool {
+        (!self.entries.is_empty() || !self.summary.is_empty()) && self.service != service
+    }
+
+    /// Call after persisting the old transcript. Only the explicitly shared text
+    /// is included in the first request to a different destination.
+    pub fn begin_request(&mut self, service: String, include: bool) -> Vec<(String, String)> {
+        let foreign = self.foreign_to(&service);
+        let prior = if !foreign || include {
+            self.context()
+        } else {
+            Vec::new()
+        };
+        if foreign {
+            *self = Self::new(self.photo);
+        }
+        self.service = service;
+        prior
     }
 
     pub fn label(&self) -> &str {
@@ -307,4 +332,27 @@ mod tests {
         std::fs::remove_dir_all(path)?;
         Ok(())
     }
+}
+
+#[test]
+fn history_is_scoped_to_a_service_even_for_legacy_transcripts() {
+    let mut s = Session::new(Some(7));
+    s.service = "local".into();
+    s.summary = "local-only-marker".into();
+    let id = s.id.clone();
+    assert!(s.begin_request("local".into(), false)[0]
+        .1
+        .contains("local-only-marker"));
+    assert_eq!(s.id, id);
+    let mut opt_in = s.clone();
+    assert!(s.begin_request("other".into(), false).is_empty());
+    assert!(s.context().is_empty());
+    assert_eq!(s.photo, Some(7));
+    assert_ne!(s.id, id);
+    opt_in.service.clear();
+    assert!(opt_in.foreign_to("other"));
+    assert!(opt_in.begin_request("other".into(), true)[0]
+        .1
+        .contains("local-only-marker"));
+    assert!(opt_in.begin_request("other".into(), false).is_empty());
 }

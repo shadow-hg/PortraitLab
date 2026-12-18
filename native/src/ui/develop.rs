@@ -12,57 +12,16 @@ pub(super) struct DevelopState {
     pub crop_angle: f32,
     pub locate: bool,
     pub portrait_open: bool,
+    pub scopes_open: Option<bool>,
+    pub parsed_map: Option<VisionMaps>,
+    pub scope_person: u8,
     pub requested_maps: u8,
+    pub requested_orientation: (u8, bool, bool),
     pub last_auto: Option<(i64, i64, bool, bool)>,
 }
 
-pub(super) fn rotate_point([x, y]: [f32; 2], turns: u8) -> [f32; 2] {
-    match turns % 4 {
-        1 => [1. - y, x],
-        2 => [1. - x, 1. - y],
-        3 => [y, 1. - x],
-        _ => [x, y],
-    }
-}
-fn rotate_box([x, y, w, h]: [f32; 4], steps: u8) -> [f32; 4] {
-    let [x1, y1] = rotate_point([x, y], steps);
-    let [x2, y2] = rotate_point([x + w, y + h], steps);
-    let (w, h) = if steps % 2 == 1 { (h, w) } else { (w, h) };
-    [x1.min(x2).max(0.), y1.min(y2).max(0.), w, h]
-}
-
-/// Masks, heal points and the crop box are in post-turn coordinates.
-/// Inpainting is in source coordinates and must stay unchanged.
-pub(super) fn rotate_recipe(recipe: &mut Recipe, steps: u8) {
-    let steps = steps % 4;
-    if steps == 0 {
-        return;
-    }
-    let g = &mut recipe.geometry;
-    g.turn = (g.turn + steps) % 4;
-    g.crop = g.crop.map(|c| rotate_box(c, steps));
-    for _ in 0..steps {
-        std::mem::swap(&mut g.flip_h, &mut g.flip_v);
-        (g.horizontal, g.vertical) = (-g.vertical, g.horizontal);
-    }
-    for layer in &mut recipe.layers {
-        layer.start = rotate_point(layer.start, steps);
-        layer.end = rotate_point(layer.end, steps);
-        layer.center = rotate_point(layer.center, steps);
-        if steps % 2 == 1 {
-            layer.radius.swap(0, 1);
-        }
-        for stroke in &mut layer.strokes {
-            for p in &mut stroke.points {
-                *p = rotate_point(*p, steps);
-            }
-        }
-    }
-    for spot in &mut recipe.spots {
-        spot.dst = rotate_point(spot.dst, steps);
-        spot.src = rotate_point(spot.src, steps);
-    }
-}
+pub(super) use crate::recipe::{rotate_point, rotate_recipe};
+use crate::recipe::rotate_box;
 
 pub(super) fn center_offset(index: usize, count: usize, width: f32, stride: f32) -> f32 {
     ((index as f32 + 0.5) * stride - width * 0.5).clamp(0., (count as f32 * stride - width).max(0.))
@@ -241,14 +200,18 @@ impl DevelopState {
     pub(super) fn stage_geometry(&self, r: &mut Recipe) {
         rotate_recipe(r, self.crop_turn);
         let turn = r.geometry.turn;
+        let old = r.geometry.clone();
         r.geometry = self.crop_geo.clone();
         r.geometry.turn = turn;
         r.geometry.rotate = self.crop_angle;
+        crate::recipe::remap_local_edits(r, &old);
     }
 }
 pub(super) fn reset_geometry(r: &mut Recipe) {
     rotate_recipe(r, (4 - r.geometry.turn % 4) % 4);
+    let old = r.geometry.clone();
     r.geometry = Default::default();
+    crate::recipe::remap_local_edits(r, &old);
 }
 impl PortraitApp {
     pub(super) fn reset_crop_stage(&mut self) {
@@ -307,7 +270,8 @@ impl PortraitApp {
         let (id, path) = (photo.id, photo.disk_path().to_owned());
         let (tx, rx) = mpsc::channel();
         self.develop.full_rx = Some(rx);
-        std::thread::spawn(move || {
+        self.decode_lane.replace(move || {
+            let _permit = jobs::full_frame();
             let result = decode_photo(&path, None)
                 .map_err(|e| e.to_string())
                 .and_then(|img| {
@@ -342,7 +306,8 @@ fn geometry_preview_is_disposable_and_reset_restores_mask_points() {
     assert_eq!(preview.geometry.rotate, -3.5);
     assert!(preview.geometry.flip_v);
     assert_eq!(preview.geometry.horizontal, 15.0);
-    assert_eq!(preview.layers[0].center, [0.25, 0.25]);
+    // Clockwise turn maps to (.25,.25); the staged vertical flip then maps to (.25,.75).
+    assert_eq!(preview.layers[0].center, [0.25, 0.75]);
     reset_geometry(&mut preview);
     assert_eq!(preview.geometry, saved.geometry);
     let actual = &preview.layers[0];

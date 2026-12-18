@@ -141,6 +141,7 @@ impl OnnxPackStatus {
         let mut pack = self.clone();
         let fx = &recipe.effects;
         let mut portrait = analyze_faces
+            || recipe.color.vibrance != 0.
             || fx.portrait != Default::default()
             || !fx.faces.is_empty()
             || fx.skin_shift != [0.; 3];
@@ -166,6 +167,10 @@ impl OnnxPackStatus {
         pack.seg_model &= subject || inspect;
         pack.depth_model &= depth;
         pack
+    }
+
+    pub fn cache_bits(&self) -> u8 {
+        self.map_bits() | (u8::from(self.runtime_dll_found && self.lama_model) << 4)
     }
 
     pub fn map_bits(&self)->u8 {
@@ -443,7 +448,7 @@ impl OnnxPackStatus {
 /// - `G`: Subject / Foreground probability (0..255)
 /// - `B`: Skin probability (0..255)
 /// - `A`: Depth (0 = near foreground .. 255 = far background/sky)
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct VisionMaps {
     pub width: u32,
     pub height: u32,
@@ -1060,6 +1065,7 @@ pub fn compute_vision_maps_oriented(
 /// Large-area non-destructive object removal:
 /// Uses DirectML `lama.onnx` ROI inference when installed, falling back to multi-scale pyramid
 /// coarse-to-fine harmonic diffusion in linear float32 space (never leaves unfilled interiors on large masks!).
+#[cfg(test)]
 pub fn apply_inpaint_regions(decoded: &DecodedImage, strokes: &[BrushStroke]) -> DecodedImage {
     apply_inpaint_regions_with_onnx(decoded, strokes, None)
 }
@@ -1069,14 +1075,26 @@ pub fn apply_inpaint_regions_with_onnx(
     strokes: &[BrushStroke],
     onnx_pack: Option<&OnnxPackStatus>,
 ) -> DecodedImage {
+    inpaint_cancellable(decoded, strokes, onnx_pack, &false.into()).expect("non-cancellable render")
+}
+
+pub fn inpaint_cancellable(
+    decoded: &DecodedImage,
+    strokes: &[BrushStroke],
+    onnx_pack: Option<&OnnxPackStatus>,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Option<DecodedImage> {
+    let proceed = || (!cancel.load(std::sync::atomic::Ordering::Acquire)).then_some(());
+    proceed()?;
     if strokes.is_empty() {
-        return decoded.clone();
+        return Some(decoded.clone());
     }
     let w = decoded.width as usize;
     let h = decoded.height as usize;
     // Rasterize strokes into a crisp mask matching aspect
     let msize = decoded.width.max(decoded.height).clamp(256, 2048);
     let mask_low = crate::image_io::aspect_mask(strokes, msize, w as f32 / h as f32);
+    proceed()?;
     let mut mask = vec![false; w * h];
     let mut soft = vec![0.0f32; w * h];
     let mut min_x = w;
@@ -1085,6 +1103,7 @@ pub fn apply_inpaint_regions_with_onnx(
     let mut max_y = 0usize;
     let mut any_masked = false;
     for y in 0..h {
+        proceed()?;
         let my = ((y as f32 / h.max(1) as f32) * (msize - 1) as f32).round() as usize;
         for x in 0..w {
             let mx = ((x as f32 / w.max(1) as f32) * (msize - 1) as f32).round() as usize;
@@ -1101,9 +1120,10 @@ pub fn apply_inpaint_regions_with_onnx(
         }
     }
     if !any_masked {
-        return decoded.clone();
+        return Some(decoded.clone());
     }
 
+    proceed()?;
     // Unpack linear RGB
     let mut img: Vec<[f32; 3]> = decoded
         .rgba16f
@@ -1116,7 +1136,12 @@ pub fn apply_inpaint_regions_with_onnx(
             ]
         })
         .collect();
-    let orig = img.clone();
+    proceed()?;
+    // Keep the original half-float pixels in place. A second RGB32F
+    // frame would cost 288 MB on a 24-megapixel image.
+    let original = |i: usize, c: usize| {
+        f16::from_bits(decoded.rgba16f[i * 4 + c]).to_f32().max(0.)
+    };
 
     // Optional DirectML LaMa ONNX ROI inference around masked bounding box (+context margin)
     let mut lama_applied = false;
@@ -1135,11 +1160,12 @@ pub fn apply_inpaint_regions_with_onnx(
             let mut roi_mask = Vec::with_capacity(rw * rh);
             for ry in y0..y1 {
                 for rx in x0..x1 {
-                    let p = orig[ry * w + rx];
+                    let p = img[ry * w + rx];
                     roi_srgb.push([linear_to_srgb(p[0]), linear_to_srgb(p[1]), linear_to_srgb(p[2])]);
                     roi_mask.push(if mask[ry * w + rx] { 1.0 } else { 0.0 });
                 }
             }
+            proceed()?;
             if let Some(filled_srgb) = pack.try_run_lama_onnx(&roi_srgb, &roi_mask, rw, rh) {
                 for ry in 0..rh {
                     for rx in 0..rw {
@@ -1159,13 +1185,22 @@ pub fn apply_inpaint_regions_with_onnx(
 
     if !lama_applied {
         // Multi-scale coarse initialization so arbitrarily large holes (even >500px wide) never fail to fill!
-        fn fill_pyramid(rgb: &mut [[f32; 3]], msk: &[bool], w: usize, h: usize, depth: usize) {
+        fn fill_pyramid(
+            rgb: &mut [[f32; 3]],
+            msk: &[bool],
+            w: usize,
+            h: usize,
+            depth: usize,
+            proceed: &impl Fn() -> Option<()>,
+        ) -> Option<()> {
+            proceed()?;
             if depth < 4 && w >= 64 && h >= 64 {
                 let cw = (w + 1) / 2;
                 let ch = (h + 1) / 2;
                 let mut c_rgb = vec![[0.0f32; 3]; cw * ch];
                 let mut c_msk = vec![false; cw * ch];
                 for cy in 0..ch {
+                    proceed()?;
                     for cx in 0..cw {
                         let mut sum = [0.0f32; 3];
                         let mut cnt = 0.0f32;
@@ -1190,7 +1225,7 @@ pub fn apply_inpaint_regions_with_onnx(
                     }
                 }
                 if c_msk.iter().any(|&v| v) {
-                    fill_pyramid(&mut c_rgb, &c_msk, cw, ch, depth + 1);
+                    fill_pyramid(&mut c_rgb, &c_msk, cw, ch, depth + 1, proceed)?;
                 }
                 // Upsample coarse solution as initial guess for masked pixels
                 for y in 0..h {
@@ -1213,6 +1248,7 @@ pub fn apply_inpaint_regions_with_onnx(
                     .collect();
                 let mut pass = 0usize;
                 while !remaining.is_empty() && pass < 256 {
+                    proceed()?;
                     pass += 1;
                     let mut newly: Vec<(usize, [f32; 3])> = Vec::new();
                     for &idx in &remaining {
@@ -1261,6 +1297,7 @@ pub fn apply_inpaint_regions_with_onnx(
                 .collect();
             let iters = if depth == 0 { 10 } else { 14 };
             for _ in 0..iters {
+                proceed()?;
                 let updates: Vec<(usize, [f32; 3])> = masked_idx
                     .par_iter()
                     .map(|&idx| {
@@ -1284,34 +1321,36 @@ pub fn apply_inpaint_regions_with_onnx(
                     rgb[idx] = val;
                 }
             }
+            Some(())
         }
-        fill_pyramid(&mut img, &mask, w, h, 0);
+        fill_pyramid(&mut img, &mask, w, h, 0, &proceed)?;
     }
 
     if let Some(pack) = onnx_pack {
-        pack.record_removal(lama_applied, &mask, &orig, &img);
+        pack.record_removal(lama_applied, &mask, original, &img);
     }
     // Soft feathered composite back into RGBA16F
+    proceed()?;
     let mut out16 = Vec::with_capacity(w * h * 4);
     let one = f16::from_f32(1.0).to_bits();
     for i in 0..w * h {
         let a = soft[i].clamp(0.0, 1.0);
-        let r = orig[i][0] * (1.0 - a) + img[i][0] * a;
-        let g = orig[i][1] * (1.0 - a) + img[i][1] * a;
-        let b = orig[i][2] * (1.0 - a) + img[i][2] * a;
+        let r = original(i, 0) * (1.0 - a) + img[i][0] * a;
+        let g = original(i, 1) * (1.0 - a) + img[i][1] * a;
+        let b = original(i, 2) * (1.0 - a) + img[i][2] * a;
         out16.push(f16::from_f32(r.clamp(0.0, 16.0)).to_bits());
         out16.push(f16::from_f32(g.clamp(0.0, 16.0)).to_bits());
         out16.push(f16::from_f32(b.clamp(0.0, 16.0)).to_bits());
         out16.push(one);
     }
 
-    DecodedImage {
+    Some(DecodedImage {
         width: decoded.width,
         height: decoded.height,
         orig_width: decoded.orig_width,
         orig_height: decoded.orig_height,
         rgba16f: out16,
-    }
+    })
 }
 
 /// Analytically solve an initial OKLab + tone-curve + 3-way grading recipe matching `ref_rgba`

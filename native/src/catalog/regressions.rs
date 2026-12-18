@@ -80,7 +80,7 @@ fn recommendations_need_confirmation_and_never_clear_manual_flags() -> Result<()
     let db = tmp.catalog()?;
     db.set_flag(1, 1)?;
     for id in [1, 2] {
-        db.suggest_cull(id, 12.0, "synthetic", -1)?;
+        db.suggest_cull(&db.get_photo(id)?, 12.0, "synthetic", -1)?;
     }
     assert_eq!(db.get_photo(2)?.flag, 0);
     assert_eq!(db.apply_suggestions(Some(&[1, 2]))?, 1);
@@ -311,6 +311,22 @@ fn tool_batches_require_scope_permission_completion_and_review() -> Result<()> {
             if req["messages"].to_string().contains("plab-") {
                 path_in_prompt.store(true, Ordering::Release);
             }
+            if model == "inspect" && *n == 2 {
+                let parts = req["messages"].as_array().unwrap().last().unwrap()["content"]
+                    .as_array()
+                    .unwrap();
+                let images: Vec<_> = parts.iter().filter(|p| p["type"] == "image_url").collect();
+                assert_eq!(images.len(), 2);
+                let url = images[0]["image_url"]["url"].as_str().unwrap();
+                use base64::Engine;
+                let jpeg = base64::engine::general_purpose::STANDARD
+                    .decode(url.split_once(',').unwrap().1)?;
+                let preview = image::load_from_memory(&jpeg)?;
+                assert!(
+                    preview.width() > 2 * preview.height(),
+                    "full before/after was lost"
+                );
+            }
             let mut calls = vec![];
             let mut call = |name: &str, args: Value| {
                 calls.push(json!({"type":"function","id":format!("c{}",calls.len()),"function":{"name":name,"arguments":args.to_string()}}));
@@ -323,6 +339,11 @@ fn tool_batches_require_scope_permission_completion_and_review() -> Result<()> {
                     call("adjust", json!({"exposure":1}));
                 } else {
                     call("adjust", json!({"region":"global","exposure":1}));
+                }
+                if model == "inspect" {
+                    for x in [0.1, 0.5] {
+                        call("inspect_region", json!({"x":x,"y":0.1,"w":0.3,"h":0.4}));
+                    }
                 }
                 if matches!(model, "missing" | "protected" | "scope") {
                     call("commit_photo", json!({}));
@@ -359,6 +380,7 @@ fn tool_batches_require_scope_permission_completion_and_review() -> Result<()> {
     let gpu = HeadlessGpu::new()?;
     for model in [
         "apply",
+        "inspect",
         "preview",
         "advice",
         "scope",
@@ -388,11 +410,12 @@ fn tool_batches_require_scope_permission_completion_and_review() -> Result<()> {
                 },
                 ..Default::default()
             },
-            scope_ids: if model == "scope" {
-                vec![1]
-            } else {
-                vec![1, 2]
-            },
+            scope: db
+                .list_photos()?
+                .into_iter()
+                .filter(|p| model != "scope" || p.id == 1)
+                .map(|p| (p.id, (p.hash, p.rev)))
+                .collect(),
             catalog_root: db.root_dir.clone(),
             shared_gpu: Some((gpu.res.device.clone(), gpu.res.queue.clone())),
             cfg: ProviderConfig {
@@ -419,7 +442,11 @@ fn tool_batches_require_scope_permission_completion_and_review() -> Result<()> {
             steer_queue: Arc::new(Mutex::new(Vec::new())),
         });
         let events: Vec<_> = rx.into_iter().collect();
-        let expected = if model == "apply" { 1. } else { 0. };
+        let expected = if matches!(model, "apply" | "inspect") {
+            1.
+        } else {
+            0.
+        };
         assert_eq!(db.get_photo(1)?.recipe.tone.exposure, expected, "{model}");
         assert_eq!(db.get_photo(2)?.recipe.tone.exposure, 0., "{model}");
         assert_eq!(
@@ -444,5 +471,265 @@ fn tool_batches_require_scope_permission_completion_and_review() -> Result<()> {
     stop.store(true, Ordering::Release);
     server.join().unwrap()?;
     assert!(!leaked.load(Ordering::Acquire));
+    Ok(())
+}
+
+#[test]
+fn bad_metadata_is_atomic_and_refresh_cannot_rebase_a_stale_ai_edit() -> Result<()> {
+    let tmp = Sandbox::new();
+    let mut db = tmp.catalog()?;
+    let mut draft = db.get_photo(1)?;
+    let sidecar = PathBuf::from(format!("{}.plab.json", draft.path));
+    let old = fs::read(&sidecar).ok();
+    assert!(db
+        .set_meta_for(
+            1,
+            Some(4),
+            Some("client"),
+            None,
+            Some("待复核"),
+            EditActor::Ai
+        )
+        .is_err());
+    let unchanged = db.get_photo(1)?;
+    assert_eq!((unchanged.stars, unchanged.tags), (0, String::new()));
+    assert_eq!(old, fs::read(&sidecar).ok());
+
+    let mut manual = draft.recipe.clone();
+    manual.geometry.turn = 1;
+    db.save_recipe(1, draft.rev, &manual, "turn", None)?;
+    draft.recipe.tone.exposure = 0.5;
+    let row = db.set_meta_for(1, Some(4), None, None, None, EditActor::Ai)?;
+    draft.refresh_metadata(&row);
+    assert_eq!(draft.stars, 4);
+    assert!(db
+        .save_recipe_for(1, draft.rev, &draft.recipe, "stale", None, EditActor::Ai)
+        .is_err());
+    assert_eq!(db.get_photo(1)?.recipe, manual);
+    Ok(())
+}
+
+#[test]
+fn overlapping_batches_undo_in_reverse_order_without_crossing_manual_edits() -> Result<()> {
+    let tmp = Sandbox::new();
+    let mut db = tmp.catalog()?;
+    let mut r = Recipe::default();
+    for id in [1, 2] {
+        r.tone.exposure = 0.5;
+        db.save_recipe(id, 0, &r, "A", Some("a"))?;
+        r.tone.exposure = 1.;
+        db.save_recipe(id, 1, &r, "B", Some("b"))?;
+    }
+    r.geometry.turn = 1;
+    db.save_recipe(2, 2, &r, "rotate", None)?;
+    let b = db.undo_batch("b")?;
+    assert_eq!((b.restored, b.skipped), (1, 1));
+    assert_eq!(db.get_photo(1)?.recipe.tone.exposure, 0.5);
+    assert_eq!(db.latest_batch_id().as_deref(), Some("a"));
+    let a = db.undo_batch("a")?;
+    assert_eq!((a.restored, a.skipped), (1, 1));
+    assert_eq!(db.get_photo(1)?.recipe, Recipe::default());
+    assert_eq!(db.get_photo(2)?.recipe, r);
+    assert!(db.latest_batch_id().is_none());
+    Ok(())
+}
+
+#[test]
+fn manual_edit_inside_one_batch_survives_undo() -> Result<()> {
+    let tmp = Sandbox::new();
+    let mut db = tmp.catalog()?;
+    let mut r = Recipe::default();
+    r.tone.exposure = 0.5;
+    db.save_recipe(1, 0, &r, "A", Some("a"))?;
+    r.geometry.turn = 1;
+    db.save_recipe(1, 1, &r, "manual", None)?;
+    let mut next = r.clone();
+    next.tone.exposure = 1.;
+    db.save_recipe(1, 2, &next, "A2", Some("a"))?;
+    assert_eq!(db.undo_batch("a")?.restored, 1);
+    assert_eq!(db.get_photo(1)?.recipe, r);
+    Ok(())
+}
+
+#[test]
+fn replacing_source_invalidates_queued_work_and_virtual_copies() -> Result<()> {
+    let tmp = Sandbox::new();
+    let mut db = tmp.catalog()?;
+    let old = db.get_photo(1)?;
+    let copy = db.create_virtual_copy(1, "copy")?;
+    db.suggest_cull(&old, 8., "old", -1)?;
+    image::RgbImage::from_pixel(500, 100, image::Rgb([180, 180, 180])).save(old.disk_path())?;
+    assert!(db.verify_source(&old).is_err());
+    db.import_path(&tmp.0.join("source"))?;
+    let row = db.get_photo(1)?;
+    assert_ne!(row.hash, old.hash);
+    assert_ne!(row.rev, old.rev);
+    assert_ne!(db.get_photo(copy.id)?.rev, copy.rev);
+    assert!(db.suggest_cull(&old, 9., "old", -1).is_err());
+    assert!(db
+        .save_recipe(1, old.rev, &old.recipe, "stale", None)
+        .is_err());
+    assert!(db.get_photo(1)?.cull_note.is_empty());
+    db.suggest_cull(&row, 3., "new", 1)?;
+    db.apply_suggestions(Some(&[1]))?;
+    assert_eq!(db.get_photo(1)?.flag, 1);
+    Ok(())
+}
+
+#[test]
+fn relinking_identical_sources_preserves_a_stack_but_replacements_do_not() -> Result<()> {
+    use crate::stack::{self, Mode, Plan};
+    let tmp = Sandbox::new();
+    let db = tmp.catalog()?;
+    let p = db.get_photo(1)?;
+    let plan = Plan::selected(&db, &p, &[1, 2], Mode::Denoise)?;
+    let next = tmp.0.join("new");
+    fs::create_dir(&next)?;
+    for file in ["A.png", "B.png"] {
+        fs::copy(tmp.0.join("source").join(file), next.join(file))?;
+    }
+    assert_eq!(db.relink_folder(&p.folder, &next)?, 2);
+    let now = db.get_photo(1)?;
+    let decode = || stack::decode(&db, &now, Some(&plan), None, &false.into());
+    assert_eq!(decode()?.width, 64);
+    image::RgbImage::new(80, 60).save(db.get_photo(2)?.disk_path())?;
+    assert!(decode().is_err());
+    Ok(())
+}
+
+#[test]
+fn local_points_follow_the_subject_when_either_section_is_locked() -> Result<()> {
+    let mut current = Recipe::default();
+    let point = [0.25, 0.625];
+    current.layers.push(MaskLayer {
+        center: point,
+        ..Default::default()
+    });
+    for turn in 0..4 {
+        for h in [false, true] {
+            for v in [false, true] {
+                let args = serde_json::json!({"turn":turn,"flipH":h,"flipV":v});
+                let (changed, _) = apply_compose(&current, &args, &[])?;
+                for r in [
+                    &changed,
+                    &merge_preserving_locks(&current, &changed, &["layers".into()]),
+                    &merge_preserving_locks(&current, &changed, &["crop".into()]),
+                ] {
+                    let src = photo_uv_to_source_uv(r.layers[0].center, r, 640, 480);
+                    assert!(
+                        (src[0] - point[0]).abs() < 1e-5 && (src[1] - point[1]).abs() < 1e-5,
+                        "{args} => {src:?}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn jpeg_and_png_exports_rebuild_only_public_exif_after_crop() -> Result<()> {
+    use exif::{experimental::Writer, Field, In, Tag, Value};
+    let tmp = Sandbox::new();
+    let fields = [
+        (Tag::Model, "Studio camera"),
+        (Tag::GPSLatitudeRef, "N"),
+        (Tag::BodySerialNumber, "private-body-658"),
+        (Tag::LensSerialNumber, "private-lens-543"),
+    ]
+    .map(|(tag, s)| Field {
+        tag,
+        ifd_num: In::PRIMARY,
+        value: Value::Ascii(vec![s.as_bytes().to_vec()]),
+    });
+    let mut writer = Writer::new();
+    for f in &fields {
+        writer.push_field(f);
+    }
+    let preview = encode_jpeg_bytes(&[80; 32 * 32 * 4], 32, 32, 90)?;
+    writer.set_jpeg(&preview, In::THUMBNAIL);
+    let mut buf = std::io::Cursor::new(Vec::new());
+    writer.write(&mut buf, true)?;
+    let before = buf.into_inner();
+    let source = exif::Reader::new().read_raw(before.clone())?;
+    assert!(source.get_field(Tag::GPSLatitudeRef, In::PRIMARY).is_some());
+    assert!(source
+        .get_field(Tag::JPEGInterchangeFormat, In::THUMBNAIL)
+        .is_some());
+    for format in ["JPEG", "PNG"] {
+        let dest = tmp.0.join(format!("delivery.{format}"));
+        export_atomic_highbit(
+            &[140; 48 * 24 * 4],
+            None,
+            48,
+            24,
+            &dest,
+            format,
+            95,
+            Some(&before),
+        )?;
+        let raw = extract_raw_exif(&dest).unwrap();
+        assert!(!raw.windows(preview.len()).any(|p| p == preview));
+        assert!(!raw.windows(8).any(|s| s == b"private-"));
+        let tags = exif::Reader::new().read_raw(raw)?;
+        for tag in [
+            Tag::GPSLatitudeRef,
+            Tag::BodySerialNumber,
+            Tag::LensSerialNumber,
+        ] {
+            assert!(tags.get_field(tag, In::PRIMARY).is_none());
+        }
+        assert!(tags.fields().all(|f| f.ifd_num == In::PRIMARY));
+        assert!(tags.get_field(Tag::Model, In::PRIMARY).is_some());
+        assert_eq!(
+            tags.get_field(Tag::PixelXDimension, In::PRIMARY)
+                .unwrap()
+                .value
+                .get_uint(0),
+            Some(48)
+        );
+        assert_eq!(
+            tags.get_field(Tag::PixelYDimension, In::PRIMARY)
+                .unwrap()
+                .value
+                .get_uint(0),
+            Some(24)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn locking_a_section_before_batch_undo_preserves_the_entire_current_version() -> Result<()> {
+    let tmp = Sandbox::new();
+    let mut db = tmp.catalog()?;
+    let mut r = Recipe::default();
+    r.tone.exposure = 1.;
+    r.color.vibrance = 15.;
+    let edited = db.save_recipe(1, 0, &r, "style", Some("locked"))?;
+    db.toggle_lock(1, "tone")?;
+    let result = db.undo_batch("locked")?;
+    assert_eq!((result.restored, result.skipped), (0, 1));
+    assert_eq!(db.get_photo(1)?.rev, edited.rev);
+    assert_eq!(db.get_photo(1)?.recipe, r);
+    Ok(())
+}
+
+#[test]
+fn undo_on_a_replacement_cannot_reactivate_a_batch_from_the_old_file() -> Result<()> {
+    let tmp = Sandbox::new();
+    let mut db = tmp.catalog()?;
+    let mut r = Recipe::default();
+    r.tone.exposure = 0.5;
+    let old = db.save_recipe(1, 0, &r, "old", Some("old"))?;
+    image::RgbImage::new(77, 33).save(old.disk_path())?;
+    db.import_path(&tmp.0.join("source"))?;
+    let now = db.get_photo(1)?;
+    r.tone.exposure = 0.8;
+    db.save_recipe(1, now.rev, &r, "new", Some("new"))?;
+    assert_eq!(db.undo_batch("new")?.restored, 1);
+    assert!(db.latest_batch_id().is_none());
+    assert_eq!(db.undo_batch("old")?.restored, 0);
+    assert_eq!(db.get_photo(1)?.recipe, now.recipe);
     Ok(())
 }

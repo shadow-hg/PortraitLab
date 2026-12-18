@@ -21,6 +21,55 @@ impl OnnxPackStatus {
         pack
     }
 
+    pub fn for_delivery(&self) -> Self {
+        Self {
+            runs: Some(Default::default()),
+            ..self.clone()
+        }
+    }
+
+    /// A loaded DLL or a successful session is not enough. Verify that the
+    /// required maps made it to the renderer, including postprocessing.
+    pub fn record_delivery_maps(&self, recipe: &crate::recipe::Recipe, vm: &super::VisionMaps) {
+        if self.runs.is_none() {
+            return;
+        }
+        let requested = Self {
+            runtime_dll_found: true,
+            portrait: true,
+            clothes: true,
+            depth_model: true,
+            seg_model: true,
+            ..Default::default()
+        }
+        .for_edit(recipe, false);
+        for (needed, available, label) in [
+            (requested.portrait, vm.stats.parsed, "人像"),
+            (requested.depth_model, vm.depth_estimated, "深度"),
+            (requested.clothes, vm.clothes_parsed, "衣物"),
+            (requested.seg_model, vm.segmented, "主体"),
+        ] {
+            if needed {
+                self.record_run(label, available);
+            }
+        }
+    }
+
+    pub fn delivery_warning(&self) -> Option<String> {
+        let results = self.take_runs()?;
+        let mut missing = Vec::new();
+        for key in ["人像", "深度", "衣物", "主体"] {
+            if results[key]["failed"].as_u64().unwrap_or(0) != 0 {
+                missing.push(key);
+            }
+        }
+        if results["removal"]["method"] == "builtin" {
+            missing.push("消除");
+        }
+        (!missing.is_empty())
+            .then(|| format!("{}模型未生效，已使用基础效果或跳过", missing.join("、")))
+    }
+
     pub fn inventory(&self) -> Value {
         let uses = [
             (
@@ -64,7 +113,7 @@ impl OnnxPackStatus {
         &self,
         used_model: bool,
         mask: &[bool],
-        before: &[[f32; 3]],
+        before: impl Fn(usize, usize) -> f32,
         after: &[[f32; 3]],
     ) {
         let Some(log) = &self.runs else { return };
@@ -73,7 +122,7 @@ impl OnnxPackStatus {
         for (i, &inside) in mask.iter().enumerate() {
             if inside {
                 pixels += 1;
-                if (0..3).any(|c| (before[i][c] - after[i][c]).abs() > 0.001) {
+                if (0..3).any(|c| (before(i, c) - after[i][c]).abs() > 0.001) {
                     changed += 1;
                 }
             }

@@ -1,6 +1,6 @@
 [package]
 name = "portraitlab-native"
-version = "0.23.0"
+version = "0.23.1"
 edition = "2021"
 description = "PortraitLab photo editor for Windows with AI-assisted editing"
 
@@ -53,6 +53,9 @@ url = "2.5"
 
 # Native Windows file/folder dialogs, DPAPI security & WIC HEIC/HEIF/AVIF codec support
 rfd = "0.15"
+jsonschema = { version = "0.66.1", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Security_Cryptography",
@@ -63,7 +66,6 @@ windows = { version = "0.58", features = [
     "Win32_Graphics_Imaging",
     "Win32_System_Com",
 ] }
-jsonschema = { version = "0.66.1", default-features = false }
 
 [profile.release]
 opt-level = 3

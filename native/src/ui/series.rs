@@ -18,8 +18,13 @@ pub(super) struct Job {
 }
 
 impl PortraitApp {
-    pub(super) fn selection_for_series(&self) -> Vec<i64> {
-        let mut ids: Vec<_> = self.selected_ids.iter().copied().collect();
+    pub(super) fn selection_for_series(&mut self) -> Vec<i64> {
+        let mut ids: Vec<_> = self
+            .visible_photos()
+            .iter()
+            .filter(|p| self.selected_ids.contains(&p.id))
+            .map(|p| p.id)
+            .collect();
         ids.sort_unstable();
         ids
     }
@@ -45,7 +50,11 @@ impl PortraitApp {
         }
     }
     pub(super) fn start_series(&mut self, ctx: &egui::Context, key: &str) {
-        if self.series.is_some() || self.ai_rx.is_some() || self.export_rx.is_some() {
+        if self.bulk.running.is_some()
+            || self.series.is_some()
+            || self.ai_rx.is_some()
+            || self.export_rx.is_some()
+        {
             self.notify(ctx, "请等待当前任务结束");
             return;
         }

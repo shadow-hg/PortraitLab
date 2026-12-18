@@ -33,7 +33,7 @@ impl PortraitApp {
     fn replace_session(&mut self, session: Session) {
         self.session = session;
         self.ai_candidates.clear();
-        self.ai_active_candidate = None;
+        self.candidate_thumbs.clear();
         self.candidate_photo = None;
         self.ai_step_log.clear();
         self.streaming_buf.clear();

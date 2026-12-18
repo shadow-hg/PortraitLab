@@ -30,7 +30,7 @@ pub fn show_develop(app: &mut PortraitApp, ctx: &egui::Context, frame: &eframe::
             .frame(
                 egui::Frame::NONE
                     .fill(BG_HEADER)
-                    .stroke(Stroke::new(1.0, LINE_DARK))
+                    .stroke(Stroke::new(1.0_f32, LINE_DARK))
                     .inner_margin(Margin::symmetric(14, 8)),
             )
             .show(ctx, |ui| {
@@ -104,9 +104,9 @@ pub fn show_develop(app: &mut PortraitApp, ctx: &egui::Context, frame: &eframe::
                                 let origin = ui.cursor().left();
                                 let is_act = app.active_id == Some(p.id);
                                 let stroke = if is_act {
-                                    Stroke::new(1.8, ACCENT)
+                                    Stroke::new(1.8_f32, ACCENT)
                                 } else {
-                                    Stroke::new(1.0, LINE_SUBTLE)
+                                    Stroke::new(1.0_f32, LINE_SUBTLE)
                                 };
                                 let resp = egui::Frame::NONE
                                     .fill(BG_STAGE)
@@ -125,9 +125,25 @@ pub fn show_develop(app: &mut PortraitApp, ctx: &egui::Context, frame: &eframe::
                                         if ui.is_rect_visible(box_rect) {
                                             if let Some(tex) = app.get_or_queue_thumb_for(p) {
                                                 draw_contained_thumb(ui, box_rect, tex, 2);
+                                            } else if p.edited {
+                                                let state = if app
+                                                    .failed_thumbs
+                                                    .contains(&app.thumb_key(p))
+                                                {
+                                                    "无预览"
+                                                } else {
+                                                    "生成中…"
+                                                };
+                                                ui.painter().text(
+                                                    box_rect.center(),
+                                                    egui::Align2::CENTER_CENTER,
+                                                    state,
+                                                    FontId::proportional(FONT_XS),
+                                                    INK_SUB,
+                                                );
                                             }
                                         }
-                                        if p.rev > 0 {
+                                        if p.edited {
                                             ui.painter().circle_filled(
                                                 Pos2::new(
                                                     box_rect.right() - 5.0,
@@ -179,15 +195,12 @@ pub fn show_develop(app: &mut PortraitApp, ctx: &egui::Context, frame: &eframe::
                     if app.active_id != Some(pid) {
                         app.open_photo(pid, frame, true);
                     }
+                    if app.draft_dirty || app.active_id != Some(pid) {
+                        return;
+                    }
                     match act {
-                        "pick" => {
-                            let _ = app.catalog.set_flag(pid, 1);
-                            app.refresh_catalog();
-                        }
-                        "reject" => {
-                            let _ = app.catalog.set_flag(pid, -1);
-                            app.refresh_catalog();
-                        }
+                        "pick" => app.flag_card(ctx, pid, 1),
+                        "reject" => app.flag_card(ctx, pid, -1),
                         "vc" => app.create_virtual_copy_active(ctx, frame),
                         "copy" => app.copy_active_recipe(ctx),
                         "paste" => app.paste_recipe_to_active(ctx, frame),
@@ -208,7 +221,7 @@ pub fn show_develop(app: &mut PortraitApp, ctx: &egui::Context, frame: &eframe::
             .frame(
                 egui::Frame::NONE
                     .fill(BG_PANEL)
-                    .stroke(Stroke::new(1.0, LINE_DARK))
+                    .stroke(Stroke::new(1.0_f32, LINE_DARK))
                     .inner_margin(Margin::same(0)),
             )
             .show(ctx, |ui| {
@@ -266,7 +279,7 @@ pub fn show_develop(app: &mut PortraitApp, ctx: &egui::Context, frame: &eframe::
                         let r = ui.min_rect();
                         ui.painter().line_segment(
                             [Pos2::new(r.left(), r.bottom()), Pos2::new(r.right(), r.bottom())],
-                            Stroke::new(1.0, LINE_SUBTLE),
+                            Stroke::new(1.0_f32, LINE_SUBTLE),
                         );
                     });
 
@@ -391,7 +404,7 @@ pub fn show_develop(app: &mut PortraitApp, ctx: &egui::Context, frame: &eframe::
                 let sep = ui.available_rect_before_wrap();
                 ui.painter().line_segment(
                     [sep.left_top(), Pos2::new(sep.right(), sep.top())],
-                    Stroke::new(1.0, LINE_DARK),
+                    Stroke::new(1.0_f32, LINE_DARK),
                 );
 
                 match app.tab {
@@ -486,7 +499,7 @@ fn show_viewport(
             }
             ui.painter().line_segment(
                 [Pos2::new(mid_x, stage_rect.top()), Pos2::new(mid_x, stage_rect.bottom())],
-                Stroke::new(1.0, LINE_SUBTLE),
+                Stroke::new(1.0_f32, LINE_SUBTLE),
             );
             Rect::from_min_max(Pos2::new(mid_x + 4.0, stage_rect.top()), stage_rect.max)
         } else {
@@ -505,8 +518,8 @@ fn show_viewport(
             (max_w, max_w / img_aspect)
         };
         let draw_rect = Rect::from_center_size(content_rect.center(), Vec2::new(draw_w, draw_h));
-        let ppp = ctx.pixels_per_point().max(1.0);
-        true_100_zoom = (orig_eff_w as f32 / (draw_w * ppp).max(1.0)).clamp(1.0, 12.0);
+        let ppp = ctx.pixels_per_point().max(0.1);
+        true_100_zoom = (orig_eff_w as f32 / (draw_w * ppp).max(1.0)).max(1.0);
 
         // Cursor-anchored scroll zoom!
         if stage_resp.hovered() && !in_crop {
@@ -514,7 +527,7 @@ fn show_viewport(
             if scroll.abs() > 0.1 {
                 let old_z = app.zoom;
                 let factor = if scroll > 0.0 { 1.15 } else { 1.0 / 1.15 };
-                let new_z = (old_z * factor).clamp(1.0, 12.0);
+                let new_z = (old_z * factor).clamp(1.0, 12.0_f32.max(true_100_zoom));
                 let cnorm = ctx
                     .pointer_hover_pos()
                     .map(|p| {
@@ -1355,6 +1368,7 @@ fn show_viewport(
         let cb = egui_wgpu::Callback::new_paint_callback(
             draw_rect,
             ViewportPaintCallback {
+                photo_id: app.active_id.unwrap_or(-1),
                 recipe: render_recipe,
                 params,
             },
@@ -1386,7 +1400,7 @@ fn show_viewport(
             ui.painter().rect_stroke(
                 pill,
                 CornerRadius::same(6),
-                Stroke::new(1.0, ACCENT),
+                Stroke::new(1.0_f32, ACCENT),
                 egui::StrokeKind::Inside,
             );
             ui.painter()
@@ -1420,17 +1434,22 @@ fn show_viewport(
                     let f = k as f32 / 3.0;
                     p.line_segment(
                         [Pos2::new(cr.left() + cr.width() * f, cr.top()), Pos2::new(cr.left() + cr.width() * f, cr.bottom())],
-                        Stroke::new(1.0, grid_col),
+                        Stroke::new(1.0_f32, grid_col),
                     );
                     p.line_segment(
                         [Pos2::new(cr.left(), cr.top() + cr.height() * f), Pos2::new(cr.right(), cr.top() + cr.height() * f)],
-                        Stroke::new(1.0, grid_col),
+                        Stroke::new(1.0_f32, grid_col),
                     );
                 }
-                p.rect_stroke(cr, 0.0, Stroke::new(1.5, Color32::WHITE), egui::StrokeKind::Inside);
+                p.rect_stroke(
+                    cr,
+                    0.0,
+                    Stroke::new(1.5_f32, Color32::WHITE),
+                    egui::StrokeKind::Inside,
+                );
                 // Crisp L-bracket corner handles
                 let l = 12.0;
-                let hst = Stroke::new(2.5, Color32::WHITE);
+                let hst = Stroke::new(2.5_f32, Color32::WHITE);
                 for (pt, sx, sy) in [
                     (cr.left_top(), 1.0, 1.0),
                     (cr.right_top(), -1.0, 1.0),
@@ -1471,8 +1490,13 @@ fn show_viewport(
                         } else {
                             Color32::WHITE
                         };
-                        ui.painter().circle_stroke(pos, r_px, Stroke::new(1.4, col));
-                        ui.painter().circle_stroke(pos, (r_px - 1.4).max(1.0), Stroke::new(1.0, Color32::from_rgba_unmultiplied(0, 0, 0, 150)));
+                        ui.painter()
+                            .circle_stroke(pos, r_px, Stroke::new(1.4_f32, col));
+                        ui.painter().circle_stroke(
+                            pos,
+                            (r_px - 1.4).max(1.0),
+                            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0, 0, 0, 150)),
+                        );
                         ui.painter().circle_filled(pos, 1.8, col);
                     }
                 }
@@ -1486,20 +1510,23 @@ fn show_viewport(
                     let sel = app.selected_spot == Some(i);
                     p.line_segment(
                         [dp, sp_pos],
-                        Stroke::new(1.1, Color32::from_rgba_unmultiplied(255, 255, 255, 140)),
+                        Stroke::new(1.1_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 140)),
                     );
                     p.circle_stroke(
                         dp,
                         r_px,
-                        Stroke::new(if sel { 2.0 } else { 1.3 }, if sp.clone_mode { WARN } else { ACCENT }),
+                        Stroke::new(
+                            if sel { 2.0 } else { 1.3_f32 },
+                            if sp.clone_mode { WARN } else { ACCENT },
+                        ),
                     );
-                    p.circle_stroke(sp_pos, (r_px * 0.85).max(4.0), Stroke::new(1.2, OK));
+                    p.circle_stroke(sp_pos, (r_px * 0.85).max(4.0), Stroke::new(1.2_f32, OK));
                     p.circle_filled(sp_pos, 2.8, OK);
                 }
                 if let Some(pos) = ctx.pointer_hover_pos() {
                     if draw_rect.contains(pos) {
                         let r_px = (app.heal_radius * draw_rect.width() * app.zoom).clamp(4.0, 140.0);
-                        p.circle_stroke(pos, r_px, Stroke::new(1.3, Color32::WHITE));
+                        p.circle_stroke(pos, r_px, Stroke::new(1.3_f32, Color32::WHITE));
                         p.circle_filled(pos, 1.5, Color32::WHITE);
                     }
                 }
@@ -1512,11 +1539,11 @@ fn show_viewport(
                             MaskKind::Gradient => {
                                 let a = puv_to_pos(layer.start);
                                 let b = puv_to_pos(layer.end);
-                                p.line_segment([a, b], Stroke::new(1.5, ACCENT));
+                                p.line_segment([a, b], Stroke::new(1.5_f32, ACCENT));
                                 p.circle_filled(a, 5.5, ACCENT);
-                                p.circle_stroke(a, 5.5, Stroke::new(1.5, Color32::WHITE));
+                                p.circle_stroke(a, 5.5, Stroke::new(1.5_f32, Color32::WHITE));
                                 p.circle_filled(b, 5.0, BG_STAGE);
-                                p.circle_stroke(b, 5.0, Stroke::new(1.8, ACCENT));
+                                p.circle_stroke(b, 5.0, Stroke::new(1.8_f32, ACCENT));
                             }
                             MaskKind::Radial => {
                                 let c = puv_to_pos(layer.center);
@@ -1525,12 +1552,12 @@ fn show_viewport(
                                     let a = (k as f32 / 48.0) * std::f32::consts::TAU;
                                     pts.push(puv_to_pos([layer.center[0]+a.cos()*layer.radius[0],layer.center[1]+a.sin()*layer.radius[1]]));
                                 }
-                                p.add(egui::Shape::line(pts, Stroke::new(1.5, ACCENT)));
+                                p.add(egui::Shape::line(pts, Stroke::new(1.5_f32, ACCENT)));
                                 let hx = puv_to_pos([(layer.center[0] + layer.radius[0]).min(1.0), layer.center[1]]);
                                 let hy = puv_to_pos([layer.center[0], (layer.center[1] + layer.radius[1]).min(1.0)]);
                                 for hp in [c, hx, hy] {
                                     p.circle_filled(hp, 5.0, ACCENT);
-                                    p.circle_stroke(hp, 5.0, Stroke::new(1.4, Color32::WHITE));
+                                    p.circle_stroke(hp, 5.0, Stroke::new(1.4_f32, Color32::WHITE));
                                 }
                             }
                             _ => {}
@@ -1545,7 +1572,8 @@ fn show_viewport(
                             * draw_rect.width().min(draw_rect.height())
                             * app.zoom)
                             .clamp(4.0, 220.0);
-                        ui.painter().circle_stroke(pos, r_px, Stroke::new(1.6, ERR));
+                        ui.painter()
+                            .circle_stroke(pos, r_px, Stroke::new(1.6_f32, ERR));
                         ui.painter().circle_filled(pos, 1.8, ERR);
                     }
                 }
@@ -1574,12 +1602,21 @@ fn show_viewport(
                 ui.painter().rect_stroke(
                     rr,
                     CornerRadius::same(2),
-                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(91, 156, 240, 85)),
+                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(91, 156, 240, 85)),
                     egui::StrokeKind::Inside,
                 );
             } else {
-                ui.painter().rect_filled(rr, 0.0, Color32::from_rgba_unmultiplied(91, 156, 240, 26));
-                ui.painter().rect_stroke(rr, 0.0, Stroke::new(1.6, ACCENT), egui::StrokeKind::Inside);
+                ui.painter().rect_filled(
+                    rr,
+                    0.0,
+                    Color32::from_rgba_unmultiplied(91, 156, 240, 26),
+                );
+                ui.painter().rect_stroke(
+                    rr,
+                    0.0,
+                    Stroke::new(1.6_f32, ACCENT),
+                    egui::StrokeKind::Inside,
+                );
                 let tag = Rect::from_min_size(rr.min + Vec2::new(6.0, 6.0), Vec2::new(68.0, 20.0));
                 ui.painter().rect_filled(tag, CornerRadius::same(4), Color32::from_rgba_unmultiplied(16, 16, 16, 220));
                 ui.painter().text(tag.center(), egui::Align2::CENTER_CENTER, "AI 聚焦区", FontId::proportional(FONT_XS), ACCENT);
@@ -1598,7 +1635,7 @@ fn show_viewport(
                 ui.centered_and_justified(|ui| {
                     egui::Frame::NONE
                         .fill(Color32::from_rgba_unmultiplied(24, 24, 24, 238))
-                        .stroke(Stroke::new(1.0, if app.canvas_tool == CanvasTool::Inpaint { ERR } else { LINE }))
+                        .stroke(Stroke::new(1.0_f32, if app.canvas_tool == CanvasTool::Inpaint { ERR } else { LINE }))
                         .corner_radius(CornerRadius::same(8))
                         .inner_margin(Margin::symmetric(10, 4))
                         .show(ui, |ui| {
@@ -1800,6 +1837,7 @@ fn show_viewport(
             Icon::ChevronRight,
             if rresp.hovered() { INK } else { DISABLED },
         );
+        super::icons::focus_ring(ui, &lresp);
         if lresp.clicked() {
             app.step_photo(-1, frame);
         }
@@ -1813,12 +1851,12 @@ fn show_viewport(
             let p = ui.painter();
             p.line_segment(
                 [Pos2::new(sx, draw_rect.top()), Pos2::new(sx, draw_rect.bottom())],
-                Stroke::new(1.5, Color32::WHITE),
+                Stroke::new(1.5_f32, Color32::WHITE),
             );
             // Central draggable grabber pill
             let grab = Rect::from_center_size(Pos2::new(sx, draw_rect.center().y), Vec2::new(26.0, 26.0));
             p.circle_filled(grab.center(), 12.0, Color32::from_rgba_unmultiplied(22, 22, 22, 232));
-            p.circle_stroke(grab.center(), 12.0, Stroke::new(1.2, Color32::WHITE));
+            p.circle_stroke(grab.center(), 12.0, Stroke::new(1.2_f32, Color32::WHITE));
             p.text(
                 grab.center(),
                 egui::Align2::CENTER_CENTER,
@@ -1888,7 +1926,7 @@ fn show_viewport(
     // Responsive Bottom Stage Toolbar (42px, collision-safe even at 628px canvas width!)
     egui::Frame::NONE
         .fill(BG_HEADER)
-        .stroke(Stroke::new(1.0, LINE_DARK))
+        .stroke(Stroke::new(1.0_f32, LINE_DARK))
         .inner_margin(Margin::symmetric(14, 0))
         .show(ui, |ui| {
             ui.set_height(toolbar_h);
@@ -1934,19 +1972,22 @@ fn show_viewport(
                         for s in 1..=5u8 {
                             let on = photo.stars >= s;
                             let (sr, resp) =
-                                ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
+                                ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+                            super::icons::focus_ring(ui, &resp);
+                            let resp =
+                                resp.on_hover_text(format!("为当前照片评 {s} 星 · 再点取消"));
                             paint_icon(
                                 ui.painter(),
-                                sr.shrink(1.0),
+                                sr.shrink(4.0),
                                 if on { Icon::StarFilled } else { Icon::StarOutline },
-                                if on { WARN } else { DISABLED },
+                                if on { WARN } else { MUTED },
                             );
                             if resp.clicked() {
                                 let next = if photo.stars == s { 0 } else { s };
                                 if let Ok(u) =
                                     app.catalog.set_meta(photo.id, Some(next), None, None, None)
                                 {
-                                    app.active_photo = Some(u);
+                                    app.refresh_active_metadata(u);
                                     app.refresh_catalog();
                                 }
                             }
@@ -1973,7 +2014,7 @@ fn show_viewport(
                             app.settle_taste_profile(true);
                         }
                         if let Ok(u) = app.catalog.set_meta(photo.id, None, None, None, Some(st)) {
-                            app.active_photo = Some(u);
+                            app.refresh_active_metadata(u);
                             app.refresh_catalog();
                         }
                     }
@@ -2086,7 +2127,32 @@ fn draw_scopes(app: &mut PortraitApp, ui: &mut egui::Ui) {
                 ScopeMode::Waveform => 1,
                 ScopeMode::Vectorscope => 2,
             };
-            if let Some(pick) = segmented_control(
+            let expanded = app
+                .develop
+                .scopes_open
+                .unwrap_or_else(|| ui.ctx().screen_rect().height() >= 760.);
+            ui.horizontal(|ui| {
+                if !expanded {
+                    if ui.button("展开示波器").clicked() {
+                        app.develop.scopes_open = Some(true);
+                    }
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "高光 {:.1}%  暗部 {:.1}%",
+                            h.clipped_high_pct, h.clipped_low_pct
+                        ))
+                        .size(FONT_SM)
+                        .color(
+                            if h.clipped_high_pct > 2. || h.clipped_low_pct > 2. {
+                                WARN
+                            } else {
+                                INK_SUB
+                            },
+                        ),
+                    );
+                    return;
+                }
+                if let Some(pick) = segmented_control(
                 ui,
                 &[(None, "直方图"), (None, "波形图"), (None, "矢量示波器")],
                 cur_s,
@@ -2097,6 +2163,9 @@ fn draw_scopes(app: &mut PortraitApp, ui: &mut egui::Ui) {
                     _ => ScopeMode::Histogram,
                 };
             }
+                if ui.small_button("收起").clicked() {app.develop.scopes_open=Some(false);}
+            });
+            if !expanded {return;}
             ui.add_space(6.0);
             let w = ui.available_width();
             let scope_h = if app.scope_mode == ScopeMode::Vectorscope { 112.0 } else { 74.0 };
@@ -2111,7 +2180,7 @@ fn draw_scopes(app: &mut PortraitApp, ui: &mut egui::Ui) {
                         let gx = rect.left() + rect.width() * (g as f32 / 4.0);
                         p.line_segment(
                             [Pos2::new(gx, rect.top()), Pos2::new(gx, rect.bottom())],
-                            Stroke::new(1.0, Color32::from_rgb(30, 30, 30)),
+                            Stroke::new(1.0_f32, Color32::from_rgb(30, 30, 30)),
                         );
                     }
                     if h.luma.len() == 256 {
@@ -2159,7 +2228,10 @@ fn draw_scopes(app: &mut PortraitApp, ui: &mut egui::Ui) {
                                 ];
                                 p.add(egui::Shape::convex_polygon(poly, fill_col, Stroke::NONE));
                             }
-                            p.add(egui::Shape::line(line_pts, Stroke::new(1.1, stroke_col)));
+                            p.add(egui::Shape::line(
+                                line_pts,
+                                Stroke::new(1.1_f32, stroke_col),
+                            ));
                         }
                     }
 
@@ -2200,7 +2272,7 @@ fn draw_scopes(app: &mut PortraitApp, ui: &mut egui::Ui) {
                         } else {
                             let mut closed = pts.clone();
                             closed.push(pts[0]);
-                            p.add(egui::Shape::line(closed, Stroke::new(1.1, col)));
+                            p.add(egui::Shape::line(closed, Stroke::new(1.1_f32, col)));
                         }
                     };
                     tri(sh_rect, sh_col, app.show_clipping || h.clipped_low_pct > 1.0);
@@ -2214,7 +2286,7 @@ fn draw_scopes(app: &mut PortraitApp, ui: &mut egui::Ui) {
                         let y = rect.top() + rect.height() * g;
                         p.line_segment(
                             [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
-                            Stroke::new(1.0, Color32::from_rgb(36, 36, 36)),
+                            Stroke::new(1.0_f32, Color32::from_rgb(36, 36, 36)),
                         );
                     }
                     if aes.waveform.len() == 64 * 32 {
@@ -2239,10 +2311,26 @@ fn draw_scopes(app: &mut PortraitApp, ui: &mut egui::Ui) {
                 ScopeMode::Vectorscope => {
                     let center = rect.center();
                     let rad = (rect.height() * 0.44).min(rect.width() * 0.44);
-                    p.circle_stroke(center, rad, Stroke::new(1.0, LINE));
-                    p.circle_stroke(center, rad * 0.5, Stroke::new(1.0, Color32::from_rgb(38, 38, 38)));
-                    p.line_segment([Pos2::new(center.x - rad, center.y), Pos2::new(center.x + rad, center.y)], Stroke::new(1.0, Color32::from_rgb(38, 38, 38)));
-                    p.line_segment([Pos2::new(center.x, center.y - rad), Pos2::new(center.x, center.y + rad)], Stroke::new(1.0, Color32::from_rgb(38, 38, 38)));
+                    p.circle_stroke(center, rad, Stroke::new(1.0_f32, LINE));
+                    p.circle_stroke(
+                        center,
+                        rad * 0.5,
+                        Stroke::new(1.0_f32, Color32::from_rgb(38, 38, 38)),
+                    );
+                    p.line_segment(
+                        [
+                            Pos2::new(center.x - rad, center.y),
+                            Pos2::new(center.x + rad, center.y),
+                        ],
+                        Stroke::new(1.0_f32, Color32::from_rgb(38, 38, 38)),
+                    );
+                    p.line_segment(
+                        [
+                            Pos2::new(center.x, center.y - rad),
+                            Pos2::new(center.x, center.y + rad),
+                        ],
+                        Stroke::new(1.0_f32, Color32::from_rgb(38, 38, 38)),
+                    );
 
                     // Broadcast 6-color Graticule Target Boxes (R / Mg / B / Cy / G / Yl in Cb-Cr plane)
                     let targets = [
@@ -2257,7 +2345,7 @@ fn draw_scopes(app: &mut PortraitApp, ui: &mut egui::Ui) {
                         let a = deg.to_radians();
                         let tp = Pos2::new(center.x + a.cos() * rad * 0.78, center.y - a.sin() * rad * 0.78);
                         let bx = Rect::from_center_size(tp, Vec2::splat(7.0));
-                        p.rect_stroke(bx, 1.0, Stroke::new(1.0, col), egui::StrokeKind::Inside);
+                        p.rect_stroke(bx, 1.0, Stroke::new(1.0_f32, col), egui::StrokeKind::Inside);
                         let lp = Pos2::new(center.x + a.cos() * (rad * 0.96), center.y - a.sin() * (rad * 0.96));
                         p.text(lp, egui::Align2::CENTER_CENTER, lbl, FontId::monospace(8.5), MUTED);
                     }
@@ -2265,7 +2353,7 @@ fn draw_scopes(app: &mut PortraitApp, ui: &mut egui::Ui) {
                     // Golden Skin Tone I-Line (123 deg)
                     let i_ang = 123.0f32.to_radians();
                     let i_end = Pos2::new(center.x + i_ang.cos() * rad, center.y - i_ang.sin() * rad);
-                    p.line_segment([center, i_end], Stroke::new(1.3, WARN));
+                    p.line_segment([center, i_end], Stroke::new(1.3_f32, WARN));
 
                     // Chromatic-tinted scatter points matching actual Cb/Cr hue!
                     if aes.vectorscope.len() == 64 * 64 {
@@ -2315,13 +2403,14 @@ fn draw_scopes(app: &mut PortraitApp, ui: &mut egui::Ui) {
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if let Some(sd) = aes.skin_hue_delta_deg {
-                            let col = if sd.abs() <= 6.0 { OK } else { WARN };
+                            let col = if sd.abs() <= 6.0 { INK_SUB } else { WARN };
                             ui.label(
-                                egui::RichText::new(format!("肤色轴 {:+.1}°", sd))
+                                egui::RichText::new(format!("人脸 {:+.1}°", sd))
                                     .font(FontId::monospace(FONT_XS))
                                     .color(col),
                             );
-                        } else if h.clipped_high_pct > 2.0 {
+                        }
+                        if h.clipped_high_pct > 2.0 {
                             ui.label(
                                 egui::RichText::new(format!("高光 {:.1}%", h.clipped_high_pct))
                                     .font(FontId::monospace(FONT_XS))
@@ -2367,7 +2456,7 @@ fn accordion_section(
     let top_rect = ui.available_rect_before_wrap();
     ui.painter().line_segment(
         [top_rect.left_top(), Pos2::new(top_rect.right(), top_rect.top())],
-        Stroke::new(1.0, LINE_SUBTLE),
+        Stroke::new(1.0_f32, LINE_SUBTLE),
     );
 
     let header_w = ui.available_width();
@@ -2425,7 +2514,7 @@ fn accordion_section(
     if lock_key.is_some() {
         let lr = Rect::from_center_size(
             Pos2::new(hrect.right() - 42.0, hrect.center().y),
-            Vec2::splat(22.0),
+            Vec2::splat(24.0),
         );
         let lresp = ui
             .interact(lr, ui.id().with("lock_btn").with(id), Sense::click())
@@ -2443,7 +2532,7 @@ fn accordion_section(
             } else if lresp.hovered() {
                 INK_SUB
             } else {
-                DISABLED
+                MUTED
             },
         );
         if lresp.clicked() {
@@ -2462,7 +2551,7 @@ fn accordion_section(
     } else if lock_clicked {
         if let (Some(pid), Some(k)) = (app.active_id, lock_key) {
             if let Ok(u) = app.catalog.toggle_lock(pid, k) {
-                app.active_photo = Some(u);
+                app.refresh_active_metadata(u);
                 app.refresh_catalog();
             }
         }
@@ -2485,7 +2574,8 @@ fn accordion_section(
             caret_c + Vec2::new(-1.8, 3.8),
         ]
     };
-    ui.painter().add(egui::Shape::line(caret_pts, Stroke::new(1.4, MUTED)));
+    ui.painter()
+        .add(egui::Shape::line(caret_pts, Stroke::new(1.4_f32, MUTED)));
 
     if is_open {
         egui::Frame::NONE
@@ -2529,7 +2619,9 @@ fn show_adjust_panel(
                         .as_ref()
                         .map(|p| p.locks.clone())
                         .unwrap_or_default();
-                    let reload_source = !app.draft.inpaint_strokes.is_empty() || app.draft.stack.is_some();
+                    let reload_source = !app.draft.inpaint_strokes.is_empty()
+                        || app.draft.stack.is_some()
+                        || app.draft.geometry != Default::default();
                     app.draft = merge_preserving_locks(&app.draft, &Recipe::default(), &locks);
                     if reload_source {
                         app.reupload_inpainted_async(frame);
@@ -2608,7 +2700,13 @@ fn show_adjust_panel(
                     } else if app.inpaint_busy {
                         ui.small("正在分析面部区域…");
                     } else if !app.active_sem_stats.parsed {
-                        if ui.link("设置 · 下载人脸分区，启用五官精修").clicked() {
+                        if ui
+                            .link(
+                                egui::RichText::new("设置 · 下载人脸分区，启用五官精修")
+                                    .size(FONT_XS),
+                            )
+                            .clicked()
+                        {
                             app.open_settings();
                             app.local_models_tab = true;
                         }
@@ -2663,7 +2761,11 @@ fn show_adjust_panel(
                         *cm = true;
                     }
                     ui.add_space(4.);
-                    ui.small("皮肤质感");
+                    ui.label(
+                        egui::RichText::new("皮肤质感")
+                            .font(bold_font(FONT_SM))
+                            .color(INK_SUB),
+                    );
                     pro_slider(
                         ui,
                         "自然磨皮",
@@ -2725,7 +2827,11 @@ fn show_adjust_panel(
                         cm,
                     );
                     ui.add_space(4.);
-                    ui.small("肤色");
+                    ui.label(
+                        egui::RichText::new("肤色")
+                            .font(bold_font(FONT_SM))
+                            .color(INK_SUB),
+                    );
                     pro_slider(
                         ui,
                         "肤色统一",
@@ -2763,7 +2869,11 @@ fn show_adjust_panel(
                         cm,
                     );
                     ui.add_space(4.);
-                    ui.small("五官与光线");
+                    ui.label(
+                        egui::RichText::new("五官与光线")
+                            .font(bold_font(FONT_SM))
+                            .color(INK_SUB),
+                    );
                     pro_slider(
                         ui,
                         "黑眼圈淡化",
@@ -3005,7 +3115,11 @@ fn show_adjust_panel(
                                     ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
                                 ui.painter().circle_filled(r.center(), if sel { 8.0 } else { 6.5 }, *col);
                                 if sel {
-                                    ui.painter().circle_stroke(r.center(), 9.5, Stroke::new(1.4, INK));
+                                    ui.painter().circle_stroke(
+                                        r.center(),
+                                        9.5,
+                                        Stroke::new(1.4_f32, INK),
+                                    );
                                 }
                                 if resp.on_hover_text(*tip).clicked() {
                                     app.hsl_band = i;
@@ -3067,16 +3181,16 @@ fn show_adjust_panel(
                         let f = g as f32 / 4.0;
                         p.line_segment(
                             [Pos2::new(rect.left() + rect.width() * f, rect.top()), Pos2::new(rect.left() + rect.width() * f, rect.bottom())],
-                            Stroke::new(1.0, Color32::from_rgb(38, 38, 38)),
+                            Stroke::new(1.0_f32, Color32::from_rgb(38, 38, 38)),
                         );
                         p.line_segment(
                             [Pos2::new(rect.left(), rect.top() + rect.height() * f), Pos2::new(rect.right(), rect.top() + rect.height() * f)],
-                            Stroke::new(1.0, Color32::from_rgb(38, 38, 38)),
+                            Stroke::new(1.0_f32, Color32::from_rgb(38, 38, 38)),
                         );
                     }
                     p.line_segment(
                         [Pos2::new(rect.left(), rect.bottom()), Pos2::new(rect.right(), rect.top())],
-                        Stroke::new(1.0, LINE),
+                        Stroke::new(1.0_f32, LINE),
                     );
 
                     if !locked {
@@ -3159,7 +3273,7 @@ fn show_adjust_panel(
                         })
                         .collect();
                     poly.push(Pos2::new(rect.right(), rect.bottom() - lut[255] * rect.height()));
-                    p.add(egui::Shape::line(poly, Stroke::new(1.8, col)));
+                    p.add(egui::Shape::line(poly, Stroke::new(1.8_f32, col)));
                     for (i, pt) in pts.iter().enumerate() {
                         let c = Pos2::new(
                             rect.left() + (pt[0] / 255.0) * rect.width(),
@@ -3167,7 +3281,11 @@ fn show_adjust_panel(
                         );
                         let is_act = app.active_curve_pt == Some(i);
                         p.circle_filled(c, if is_act { 5.0 } else { 4.0 }, BG_STAGE);
-                        p.circle_stroke(c, if is_act { 5.0 } else { 4.0 }, Stroke::new(1.8, col));
+                        p.circle_stroke(
+                            c,
+                            if is_act { 5.0 } else { 4.0 },
+                            Stroke::new(1.8_f32, col),
+                        );
                     }
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
@@ -3727,6 +3845,7 @@ fn show_adjust_panel(
                                 }
                             }
                         }
+                        let old = app.draft.geometry.clone();
                         let geo = if staging {
                             &mut app.develop.crop_geo
                         } else {
@@ -3742,6 +3861,11 @@ fn show_adjust_panel(
                                     *cm = true;
                                 }
                             }
+                        }
+                        if !staging && old != app.draft.geometry {
+                            crate::recipe::remap_local_edits(&mut app.draft, &old);
+                            app.ai_roi = None;
+                            app.reupload_inpainted_async(frame);
                         }
                     });
                     let (src_w, src_h) = app
@@ -4113,7 +4237,7 @@ fn show_presets_panel(
     let sep = ui.available_rect_before_wrap();
     ui.painter().line_segment(
         [sep.left_top(), Pos2::new(sep.right(), sep.top())],
-        Stroke::new(1.0, LINE_SUBTLE),
+        Stroke::new(1.0_f32, LINE_SUBTLE),
     );
 
     // 2. Scrollable 2-Column Achromatic Darkroom Preset Grid + Canonical 3D LUT Dock
@@ -4207,7 +4331,7 @@ fn show_presets_panel(
                                         p.rect_stroke(
                                             rect,
                                             CornerRadius::same(6),
-                                            Stroke::new(1.4, ACCENT),
+                                            Stroke::new(1.4_f32, ACCENT),
                                             egui::StrokeKind::Inside,
                                         );
                                     }
@@ -4332,7 +4456,7 @@ fn show_presets_panel(
                                     {
                                         if let Some(pid) = app.active_id {
                                             if let Ok(u) = app.catalog.toggle_lock(pid, "look") {
-                                                app.active_photo = Some(u);
+                                                app.refresh_active_metadata(u);
                                                 app.refresh_catalog();
                                             }
                                         }
@@ -4655,11 +4779,11 @@ fn show_chat_panel(
         let sep = ui.available_rect_before_wrap();
         ui.painter().line_segment(
             [sep.left_top(), Pos2::new(sep.right(), sep.top())],
-            Stroke::new(1.0, LINE_SUBTLE),
+            Stroke::new(1.0_f32, LINE_SUBTLE),
         );
 
         let mut jump_photo: Option<i64> = None;
-        let mut apply_cand: Option<(usize, String, Recipe)> = None;
+        let mut apply_cand: Option<(String, Recipe)> = None;
 
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -4756,7 +4880,7 @@ fn show_chat_panel(
                             egui::Frame::NONE
                                 .fill(BG_CARD)
                                 .stroke(Stroke::new(
-                                    1.0,
+                                    1.0_f32,
                                     Color32::from_rgba_unmultiplied(
                                         91,
                                         156,
@@ -4791,85 +4915,6 @@ fn show_chat_panel(
                                             }
                                         });
                                     });
-                                });
-                            ui.add_space(8.0);
-                        }
-
-                        // Hover-Previewable 3-Style Candidate Cards!
-                        if !app.ai_candidates.is_empty() && app.candidate_photo == app.active_id && running {
-                            ui.label(egui::RichText::new("AI 正在比较风格，无需选择。完成后可试用其他方案。")
-                                .size(FONT_XS).color(MUTED));
-                        } else if !app.ai_candidates.is_empty() && app.candidate_photo == app.active_id {
-                            egui::Frame::NONE
-                                .fill(BG_CARD)
-                                .corner_radius(CornerRadius::same(6))
-                                .inner_margin(Margin::same(8))
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        egui::RichText::new("其他风格可选 · 悬停预览，点击应用到当前照片")
-                                            .font(bold_font(FONT_XS))
-                                            .color(MUTED),
-                                    );
-                                    ui.add_space(5.0);
-                                    let cands = app.ai_candidates.clone();
-                                    for (idx, (cname, crec)) in cands.into_iter().enumerate() {
-                                        let is_sel = app.ai_active_candidate == Some(idx);
-                                        let (cr, cresp) = ui.allocate_exact_size(
-                                            Vec2::new(ui.available_width(), 30.0),
-                                            Sense::click(),
-                                        );
-                                        let bg = if is_sel {
-                                            SEL_BG
-                                        } else if cresp.hovered() {
-                                            BG_HOVER
-                                        } else {
-                                            BG_INPUT
-                                        };
-                                        ui.painter().rect_filled(cr, CornerRadius::same(5), bg);
-                                        if is_sel {
-                                            ui.painter().rect_stroke(
-                                                cr,
-                                                CornerRadius::same(5),
-                                                Stroke::new(1.2, ACCENT),
-                                                egui::StrokeKind::Inside,
-                                            );
-                                        }
-                                        let short = truncate_to_width(
-                                            ui.painter(),
-                                            &cname,
-                                            FontId::proportional(FONT_SM),
-                                            cr.width() - 36.0,
-                                        );
-                                        ui.painter().text(
-                                            Pos2::new(cr.left() + 10.0, cr.center().y),
-                                            egui::Align2::LEFT_CENTER,
-                                            short,
-                                            FontId::proportional(FONT_SM),
-                                            if is_sel { Color32::WHITE } else { INK },
-                                        );
-                                        if is_sel {
-                                            paint_icon(
-                                                ui.painter(),
-                                                Rect::from_center_size(
-                                                    Pos2::new(cr.right() - 14.0, cr.center().y),
-                                                    Vec2::splat(12.0),
-                                                ),
-                                                Icon::Check,
-                                                ACCENT,
-                                            );
-                                        }
-                                        let cresp = cresp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                                        if cresp.hovered() || cresp.clicked() {
-                                                    let locks=app.active_photo.as_ref().map(|p|p.locks.as_slice()).unwrap_or_default();
-                                                    let style=crate::recipe::rebase_candidate(app.guard.candidate_base.as_ref().unwrap_or(&app.draft),&crec,&app.draft,locks);
-                                            if cresp.clicked() {
-                                                apply_cand = Some((idx, cname, style));
-                                            } else {
-                                                app.preset_hover = Some((format!("AI 候选 · {cname}"), style));
-                                            }
-                                        }
-                                        ui.add_space(4.0);
-                                    }
                                 });
                             ui.add_space(8.0);
                         }
@@ -4981,7 +5026,7 @@ fn show_chat_panel(
                                         |ui| {
                                             egui::Frame::NONE
                                                 .fill(BG_CARD)
-                                                .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(91, 156, 240, 120)))
+                                                .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(91, 156, 240, 120)))
                                                 .corner_radius(CornerRadius::same(6))
                                                 .inner_margin(Margin::symmetric(9, 5))
                                                 .show(ui, |ui| {
@@ -4998,7 +5043,7 @@ fn show_chat_panel(
                                     // Structured Darkroom Result Card (Photo + Diff chips + Compare action!)
                                     egui::Frame::NONE
                                         .fill(BG_HEADER)
-                                        .stroke(Stroke::new(1.0, LINE_SUBTLE))
+                                        .stroke(Stroke::new(1.0_f32, LINE_SUBTLE))
                                         .corner_radius(CornerRadius::same(6))
                                         .inner_margin(Margin::same(9))
                                         .show(ui, |ui| {
@@ -5116,13 +5161,68 @@ fn show_chat_panel(
                                     .color(INK),
                             );
                         }
+                        // Keep style samples at the visible end of a bottom-aligned conversation.
+                        if !app.ai_candidates.is_empty() && app.candidate_photo == app.active_id && running {
+                            ui.label(egui::RichText::new("AI 正在比较风格，无需选择。完成后可试用其他方案。")
+                                .size(FONT_XS).color(MUTED));
+                        } else if !app.ai_candidates.is_empty() && app.candidate_photo == app.active_id {
+                            egui::Frame::NONE
+                                .fill(BG_CARD)
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::same(8))
+                                .show(ui, |ui| {
+                                    let applied = app.active_photo.as_ref().and_then(|photo| {
+                                        app.ai_candidates.iter().position(|(_,r)| *r == photo.recipe)
+                                    });
+                                    let status = if app.draft_dirty { "手动调整中" } else if applied.is_some() { "已匹配保存版本" } else { "当前为自定义" };
+                                    ui.label(egui::RichText::new(format!("候选风格 · {status}")).font(bold_font(FONT_SM)));
+                                    ui.small("悬停预览，点击应用到当前照片");
+                                    ui.add_space(4.);
+                                    let width = ((ui.available_width()-12.)/3.).floor();
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x=6.;
+                                        for (idx,(name,candidate)) in app.ai_candidates.iter().enumerate() {
+                                            let (rect,resp)=ui.allocate_exact_size(Vec2::new(width,104.),Sense::click());
+                                            let selected=applied==Some(idx);
+                                            let paint=ui.painter().clone();
+                                            paint.rect_filled(rect,5.,if selected {SEL_BG} else {BG_INPUT});
+                                            let preview=Rect::from_min_size(rect.min+Vec2::splat(3.),Vec2::new(width-6.,58.));
+                                            if let Some(tex)=app.candidate_thumbs.get(idx) {
+                                                draw_contained_thumb(ui,preview,tex,3);
+                                            }
+                                            let short=name.split_once(" · ").map_or(name.as_str(),|(_,n)|n);
+                                            let text=truncate_to_width(&paint,short,FontId::proportional(FONT_SM),width-8.);
+                                            paint.text(rect.center_top()+Vec2::new(0.,72.),egui::Align2::CENTER_CENTER,text,FontId::proportional(FONT_SM),INK);
+                                            let state=if resp.hovered()&&!selected {"预览中"} else if selected {"已应用"} else {"试用"};
+                                            paint.text(rect.center_top()+Vec2::new(0.,91.),egui::Align2::CENTER_CENTER,state,bold_font(FONT_XS),if selected {ACCENT} else {INK_SUB});
+                                            if selected || resp.hovered() || resp.has_focus() {
+                                                paint.rect_stroke(rect,5.,Stroke::new(1.5_f32,ACCENT),egui::StrokeKind::Inside);
+                                            }
+                                            let resp = resp.on_hover_text(name).on_hover_cursor(egui::CursorIcon::PointingHand);
+                                            if resp.hovered() || resp.clicked() {
+                                                let locks=app.active_photo.as_ref().map(|p|p.locks.as_slice()).unwrap_or_default();
+                                                let base=applied.map(|i|&app.ai_candidates[i].1)
+                                                    .or(app.guard.candidate_base.as_ref()).unwrap_or(&app.draft);
+                                                let style=crate::recipe::rebase_candidate(base,candidate,&app.draft,locks);
+                                                if resp.clicked() {
+                                                    apply_cand = Some((name.clone(),style));
+                                                } else {
+                                                    app.preset_hover=Some((format!("AI 候选 · {name}"),style));
+                                                }
+                                            }
+                                        }
+                                    });
+                                });
+                            ui.add_space(8.0);
+                        }
+
                     });
             });
 
         if let Some(pid) = jump_photo {
             app.open_photo(pid, frame, true);
         }
-        if let Some((idx, cname, crec)) = apply_cand {
+        if let Some((cname, crec)) = apply_cand {
             if app.active_photo.as_ref().is_none_or(|p|Some(p.id)!=app.candidate_photo || matches!(p.state.as_str(),"已确认"|"跳过")){app.notify(ctx,"目标已变化或受保护");return;}
             app.last_ai_baseline=None;
             app.draft = crec;
@@ -5132,7 +5232,8 @@ fn show_chat_panel(
             if app.draft_dirty {
                 app.notify(ctx, "应用失败，请检查当前照片的版本或保护状态");
             } else {
-                app.ai_active_candidate = Some(idx);
+                // The applied recipe may include retained manual edits. Only
+                // label an exact match to a proposal as that saved version.
                 app.notify(ctx, format!("已应用 {cname}，可撤销"));
             }
             app.sync_active_lut(frame);
@@ -5147,7 +5248,7 @@ fn show_chat_panel(
             Pos2::new(footer_rect.left(), footer_rect.top()),
             Pos2::new(footer_rect.right(), footer_rect.top()),
         ],
-        Stroke::new(1.0, LINE_SUBTLE),
+        Stroke::new(1.0_f32, LINE_SUBTLE),
     );
     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(footer_rect), |ui| {
         egui::Frame::NONE
@@ -5290,7 +5391,7 @@ fn show_chat_panel(
                                         ui.painter(),
                                         &app.provider_cfg.model,
                                         FontId::proportional(FONT_XS),
-                                        (box_inner_w - 60.0).max(80.0),
+                                        (box_inner_w - 150.0).max(55.0),
                                     )
                                 } else {
                                     "配置 AI 模型".into()
@@ -5304,23 +5405,21 @@ fn show_chat_panel(
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        let can_send = !app.chat_input.trim().is_empty();
-                                        let (sr, sresp) = ui.allocate_exact_size(
-                                            Vec2::splat(28.0),
-                                            if can_send { Sense::click() } else { Sense::hover() },
-                                        );
-                                        ui.painter().rect_filled(
-                                            sr,
-                                            CornerRadius::same(6),
-                                            if can_send { ACCENT } else { BG_CARD },
-                                        );
-                                        paint_icon(
-                                            ui.painter(),
-                                            Rect::from_center_size(sr.center(), Vec2::splat(14.5)),
-                                            Icon::Send,
-                                            if can_send { Color32::from_rgb(15, 22, 32) } else { DISABLED },
-                                        );
-                                        if (can_send && sresp.clicked()) || (can_send && enter_send) {
+                                        let count = app.ai_targets().len();
+                                        let can_send =
+                                            !app.chat_input.trim().is_empty() && count > 0;
+                                        use crate::harness::pi::Mode;
+                                        let mut policy = app.guard.policy;
+                                        policy.restrict(&app.chat_input);
+                                        let text = match policy.mode {
+                                            Mode::Advice => format!("点评 {count} 张"),
+                                            Mode::Preview => "生成预览".to_owned(),
+                                            Mode::Apply => format!("应用到 {count} 张"),
+                                        };
+                                        if primary_button(ui, Some(Icon::Send), &text, can_send)
+                                            .clicked()
+                                            || (can_send && enter_send)
+                                        {
                                             app.request_ai_run(ctx);
                                         }
                                     },

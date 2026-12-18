@@ -195,12 +195,15 @@ pub fn decode(
     stop: &AtomicBool,
 ) -> Result<DecodedImage> {
     check(stop)?;
+    if plan.is_some() {
+        cat.verify_source(base)?;
+    }
     let mut reference = decode_photo(base.disk_path(), limit)?;
     let Some(plan) = plan else {
         return Ok(reference);
     };
     ensure!(
-        plan.base == base.hash && (1..32).contains(&plan.frames.len()),
+        cat.matches_source(base, &plan.base) && (1..32).contains(&plan.frames.len()),
         "合成配方不属于这张照片，请重新选择来源"
     );
     let (w, h) = (reference.width as usize, reference.height as usize);
@@ -224,9 +227,10 @@ pub fn decode(
         check(stop)?;
         let frame = cat.get_photo(*id)?;
         ensure!(
-            &frame.hash == signature && frame.id != base.id,
+            cat.matches_source(&frame, signature) && frame.id != base.id,
             "合成来源已变化，请重新选择"
         );
+        cat.verify_source(&frame)?;
         let next = decode_photo(frame.disk_path(), limit)?;
         check(stop)?;
         accumulate(&reference, &next, &mut sum, plan.mode)?;

@@ -23,6 +23,25 @@ pub(super) fn source_point([u, v]: [f32; 2], recipe: &Recipe, size: [u32; 2]) ->
     photo_uv_to_source_uv([x + u * w, y + v * h], recipe, size[0], size[1])
 }
 
+// Pi beforeToolCall guard. A normalized box is meaningful only in the
+// exact composition the user saw when granting the selection.
+pub(super) fn validated_selection(
+    selection: &Option<(i64, [f32; 4], crate::recipe::Geometry, f32)>,
+    id: i64,
+    recipe: &Recipe,
+) -> Result<Option<[f32; 4]>> {
+    if let Some((owner, rect, original, distortion)) = selection {
+        if *owner == id {
+            ensure!(
+                &recipe.geometry == original && recipe.optics.distortion == *distortion,
+                "构图已经改变，请在新画面重新圈选消除范围"
+            );
+            return Ok(Some(*rect));
+        }
+    }
+    Ok(None)
+}
+
 pub(super) fn remove(
     recipe: &Recipe,
     args: &Value,
@@ -283,18 +302,34 @@ mod tests {
     }
 }
 
-pub(super) fn visible_map(
+pub(crate) fn visible_map(
     vm: &VisionMaps,
     r: &Recipe,
     size: [u32; 2],
     w: u32,
     h: u32,
 ) -> VisionMaps {
-    let mut out = vm.clone();
-    out.width = w;
-    out.height = h;
-    out.rgba = vec![0; (w * h * 4) as usize];
-    for (i, px) in out.rgba.chunks_exact_mut(4).enumerate() {
+    VisionMaps {
+        width: w,
+        height: h,
+        stats: vm.stats.clone(),
+        rgba: project_mask(vm, r, size, w, h, 0),
+        ..Default::default()
+    }
+}
+
+/// Only project the channels needed for measurement. Avoid cloning the
+/// full face, garment and depth buffers on every slider movement.
+pub(crate) fn project_mask(
+    vm: &VisionMaps,
+    r: &Recipe,
+    size: [u32; 2],
+    w: u32,
+    h: u32,
+    person: u8,
+) -> Vec<u8> {
+    let mut out = vec![0; (w * h * 4) as usize];
+    for (i, px) in out.chunks_exact_mut(4).enumerate() {
         let [x, y] = source_point(
             [
                 ((i as u32 % w) as f32 + 0.5) / w as f32,
@@ -310,7 +345,25 @@ pub(super) fn visible_map(
             as usize;
         if let Some(p) = vm.rgba.get(off..off + 4) {
             px.copy_from_slice(p);
+            if person != 0 && vm.features.get(off + 3) != Some(&person) {
+                px[2] = 0;
+            }
         }
     }
     out
+}
+
+#[test]
+fn visible_skin_excludes_the_background_and_other_faces() {
+    let vm = VisionMaps {
+        width: 3,
+        height: 1,
+        rgba: vec![0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 100, 0],
+        features: vec![0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 0],
+        ..Default::default()
+    };
+    let mut r = Recipe::default();
+    r.geometry.flip_h = true;
+    let mask = project_mask(&vm, &r, [3, 1], 3, 1, 1);
+    assert_eq!([mask[2], mask[6], mask[10]], [0, 0, 255]);
 }

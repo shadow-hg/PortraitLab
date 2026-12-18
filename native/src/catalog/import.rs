@@ -71,6 +71,32 @@ struct Entry {
     sidecar: Option<(Recipe, u8, i8, String)>,
 }
 
+fn index_key(path: &std::path::Path, size: u64, modified: std::time::Duration) -> String {
+    let mut key = Sha256::new();
+    key.update(path.to_string_lossy().to_lowercase().as_bytes());
+    key.update(size.to_le_bytes());
+    key.update(modified.as_nanos().to_le_bytes());
+    format!("idx_{}", hex::encode(key.finalize()))
+}
+
+pub(super) fn verify_disk(row: &super::PhotoRecord) -> Result<()> {
+    let path = row.disk_path();
+    let current = if row.hash.starts_with("idx_") {
+        let md = path.metadata()?;
+        index_key(
+            path,
+            md.len(),
+            md.modified()?
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default(),
+        )
+    } else {
+        crate::image_io::sha256_file(path)?
+    };
+    anyhow::ensure!(current == row.hash, "{} 原片已更改，请重新扫描", row.name);
+    Ok(())
+}
+
 impl Entry {
     fn stat(file: walkdir::DirEntry, has_sidecar: bool) -> Result<Self> {
         let md = file.metadata()?;
@@ -80,10 +106,7 @@ impl Entry {
             .unwrap_or_default();
         let path = file.into_path();
         // This is a cache identity, not a content digest. Never open the original here.
-        let mut key = Sha256::new();
-        key.update(path.to_string_lossy().to_lowercase().as_bytes());
-        key.update(md.len().to_le_bytes());
-        key.update(modified.as_nanos().to_le_bytes());
+        let key = index_key(&path, md.len(), modified);
         // Preserve existing edits on a fresh catalog. Only a pre-existing small JSON
         // sidecar is read, and never while holding a database write lock.
         let sidecar = if has_sidecar {
@@ -95,7 +118,7 @@ impl Entry {
             path,
             size: md.len() as i64,
             mtime: modified.as_secs() as i64,
-            key: format!("idx_{}", hex::encode(key.finalize())),
+            key,
             sidecar,
         })
     }
@@ -124,9 +147,19 @@ impl Entry {
             }
             db.prepare_cached(
                 "UPDATE photos SET hash=?1,size=?2,mtime=?3,width=0,height=0,meta='{}',
-                 embed='[]',issue='' WHERE id=?4 OR parent_id=?4",
+                 embed='[]',issue='',rev=rev+1,cull_note='',cull_score=0,review='' WHERE id=?4 OR parent_id=?4",
             )?
             .execute(params![self.key, self.size, self.mtime, id])?;
+            // An undo on the replacement must not reconnect to a batch
+            // whose predecessor cursor belongs to the previous source.
+            db.execute(
+                "UPDATE batch_items SET dismissed=1 WHERE pid IN
+                 (SELECT id FROM photos WHERE id=?1 OR parent_id=?1)",
+                [id],
+            )?;
+            db.execute("DELETE FROM settings WHERE k IN (SELECT 'pending_ai_'||id FROM photos WHERE id=?1 OR parent_id=?1)", [id])?;
+            db.execute("DELETE FROM suggestions WHERE pid IN (SELECT id FROM photos WHERE id=?1 OR parent_id=?1)",[id])?;
+            db.execute("DELETE FROM cull_undo WHERE pid IN (SELECT id FROM photos WHERE id=?1 OR parent_id=?1)",[id])?;
             return Ok(true);
         }
         let name = self.path.file_name().unwrap_or_default().to_string_lossy();

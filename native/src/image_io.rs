@@ -300,7 +300,7 @@ fn decode_via_wic(path: &Path, preview: Option<u32>) -> Result<(DynamicImage, Op
 }
 
 #[cfg(not(windows))]
-fn decode_via_wic(path: &Path, preview: Option<u32>) -> Result<(DynamicImage, Option<Vec<u8>>)> {
+fn decode_via_wic(path: &Path, _preview: Option<u32>) -> Result<(DynamicImage, Option<Vec<u8>>)> {
     bail!("非 Windows 平台暂不支持 WIC 解码: {}", path.display())
 }
 
@@ -337,6 +337,48 @@ pub struct DecodedImage {
 }
 
 impl DecodedImage {
+    /// Area filter in scene-linear light. Weight fractional source pixels so
+    /// non-integer reductions and periodic textures are insensitive to phase.
+    pub fn area_reduce(&self, width: u32, height: u32) -> Self {
+        let (w, h) = (width as usize, height as usize);
+        let sw = self.width as usize;
+        let sx = self.width as f64 / width as f64;
+        let sy = self.height as f64 / height as f64;
+        let mut pixels = vec![0; w * h * 4];
+        pixels
+            .par_chunks_mut(w * 4)
+            .enumerate()
+            .for_each(|(y, row)| {
+                let (t, b) = (y as f64 * sy, (y + 1) as f64 * sy);
+                for (x, dst) in row.chunks_exact_mut(4).enumerate() {
+                    let (l, r) = (x as f64 * sx, (x + 1) as f64 * sx);
+                    let mut sum = [0.; 4];
+                    for j in t as usize..(b.ceil() as usize).min(self.height as usize) {
+                        let wy = b.min((j + 1) as f64) - t.max(j as f64);
+                        for i in l as usize..(r.ceil() as usize).min(sw) {
+                            let weight = wy * (r.min((i + 1) as f64) - l.max(i as f64));
+                            let offset = (j * sw + i) * 4;
+                            for c in 0..4 {
+                                sum[c] +=
+                                    f16::from_bits(self.rgba16f[offset + c]).to_f64() * weight;
+                            }
+                        }
+                    }
+                    for c in 0..4 {
+                        dst[c] = f16::from_f64(sum[c] / (sx * sy)).to_bits();
+                    }
+                }
+            });
+        Self {
+            width,
+            height,
+            orig_width: self.orig_width,
+            orig_height: self.orig_height,
+            rgba16f: pixels,
+        }
+    }
+
+    #[cfg(test)]
     pub fn from_srgb_rgba8(width: u32, height: u32, rgba8: &[u8]) -> Self {
         let mut rgba16f = Vec::with_capacity((width as usize) * (height as usize) * 4);
         let one = f16::from_f32(1.0).to_bits();

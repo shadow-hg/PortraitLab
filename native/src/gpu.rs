@@ -2505,9 +2505,25 @@ impl GpuPhotoResources {
         Ok(rgba)
     }
 
+    fn filtered_size(
+        img: &DecodedImage,
+        recipe: &Recipe,
+        out_w: u32,
+        out_h: u32,
+        view: [f32; 4],
+    ) -> (u32, u32) {
+        let (w, h) = effective_dimensions(img.width, img.height, &recipe.geometry);
+        let scale = (out_w as f32 / (w as f32 * view[2]))
+            .max(out_h as f32 / (h as f32 * view[3]))
+            .min(1.);
+        let dim = |d: u32| ((d as f32 * scale).round() as u32).clamp(1, d);
+        (dim(img.width), dim(img.height))
+    }
+
     fn upload_temp_src_ex(
         &self,
-        img: &DecodedImage,
+        full: &DecodedImage,
+        filtered: (u32, u32),
         turn: u8,
         flip_h: bool,
         flip_v: bool,
@@ -2521,6 +2537,13 @@ impl GpuPhotoResources {
         wgpu::TextureView,
         VisionMaps,
     ) {
+        let reduced;
+        let img = if filtered != (full.width, full.height) {
+            reduced = full.area_reduce(filtered.0, filtered.1);
+            &reduced
+        } else {
+            full
+        };
         let src_tex = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("offscreen_src_f16"),
             size: wgpu::Extent3d {
@@ -2556,7 +2579,7 @@ impl GpuPhotoResources {
         );
         let view = src_tex.create_view(&Default::default());
         let (btex, bview) = self.generate_gaussian_blur(&view, img.width, img.height);
-        let vm = compute_vision_maps_oriented(img, onnx_pack, turn, flip_h, flip_v);
+        let vm = compute_vision_maps_oriented(full, onnx_pack, turn, flip_h, flip_v);
         let (stex, sview) = self.upload_sem_tex(&vm);
         (src_tex, view, btex, bview, stex, sview, vm)
     }
@@ -2598,11 +2621,15 @@ impl GpuPhotoResources {
         let maps=onnx_pack.map(|p|p.for_edit(recipe,false));
         let (_src_tex, src_view, _btex, blur_view, _stex, sem_view, _vm) = self.upload_temp_src_ex(
             effective_img,
+            Self::filtered_size(effective_img, recipe, out_w, out_h, view_rect),
             recipe.geometry.turn,
             recipe.geometry.flip_h,
             recipe.geometry.flip_v,
             maps.as_ref(),
         );
+        if let Some(pack) = onnx_pack {
+            pack.record_delivery_maps(recipe, &_vm);
+        }
         self.render_from_uploaded_u8(
             &src_view,
             &blur_view,
@@ -2715,11 +2742,15 @@ impl GpuPhotoResources {
         let maps=onnx_pack.map(|p|p.for_edit(recipe,false));
         let (_src_tex, src_view, _btex, blur_view, _stex, sem_view, _vm) = self.upload_temp_src_ex(
             effective_img,
+            Self::filtered_size(effective_img, recipe, out_w, out_h, view_rect),
             recipe.geometry.turn,
             recipe.geometry.flip_h,
             recipe.geometry.flip_v,
             maps.as_ref(),
         );
+        if let Some(pack) = onnx_pack {
+            pack.record_delivery_maps(recipe, &_vm);
+        }
         let brush_tex = Self::create_brush_tex(&self.device);
         self.upload_brush_masks_to(&brush_tex, recipe, (img.width, img.height));
         let brush_view = brush_tex.create_view(&wgpu::TextureViewDescriptor {
@@ -2952,7 +2983,18 @@ impl GpuPhotoResources {
 }
 
 struct CachedOffscreenSrc {
-    key: (i64, u32, u32, u8, bool, bool, Vec<crate::recipe::BrushStroke>, Option<crate::stack::Plan>,u8),
+    key: (
+        i64,
+        u32,
+        u32,
+        u8,
+        bool,
+        bool,
+        Vec<crate::recipe::BrushStroke>,
+        Option<crate::stack::Plan>,
+        u8,
+        (u32, u32),
+    ),
     _src_tex: wgpu::Texture,
     src_view: wgpu::TextureView,
     _blur_tex: wgpu::Texture,
@@ -2968,12 +3010,6 @@ pub struct HeadlessGpu {
 }
 
 impl HeadlessGpu {
-    pub fn face_bounds(&self) -> &[[f32; 4]] {
-        self.cached
-            .as_ref()
-            .map(|c| c.vmaps.face_bounds.as_slice())
-            .unwrap_or_default()
-    }
     pub fn from_shared(device: Arc<wgpu::Device>, queue: Arc<wgpu::Queue>) -> Self {
         Self {
             res: GpuPhotoResources::new(device, queue, wgpu::TextureFormat::Rgba8Unorm),
@@ -3034,6 +3070,7 @@ impl HeadlessGpu {
     ) -> Result<(Vec<u8>, VisionMaps)> {
         self.res.check_size(img, out_w, out_h)?;
         let maps = onnx_pack.map(|p| p.for_edit(recipe, true));
+        let filtered = GpuPhotoResources::filtered_size(img, recipe, out_w, out_h, view_rect);
         let key = (
             photo_id,
             img.width,
@@ -3044,6 +3081,7 @@ impl HeadlessGpu {
             recipe.inpaint_strokes.clone(),
             recipe.stack.clone(),
             maps.as_ref().map_or(0,OnnxPackStatus::map_bits),
+            filtered,
         );
         let hit = self.cached.as_ref().is_some_and(|c| c.key == key);
         if !hit {
@@ -3056,6 +3094,7 @@ impl HeadlessGpu {
             };
             let (st, sv, bt, bv, semt, semv, vm) = self.res.upload_temp_src_ex(
                 effective_img,
+                filtered,
                 recipe.geometry.turn,
                 recipe.geometry.flip_h,
                 recipe.geometry.flip_v,
@@ -3092,6 +3131,7 @@ impl HeadlessGpu {
 }
 
 pub struct ViewportPaintCallback {
+    pub photo_id: i64,
     pub recipe: Recipe,
     pub params: GpuParams,
 }
@@ -3105,7 +3145,10 @@ impl egui_wgpu::CallbackTrait for ViewportPaintCallback {
         _egui_encoder: &mut wgpu::CommandEncoder,
         resources: &mut egui_wgpu::CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
-        if let Some(gpu) = resources.get::<GpuPhotoResources>() {
+        if let Some(gpu) = resources
+            .get::<GpuPhotoResources>()
+            .filter(|g| g.source_id == self.photo_id)
+        {
             gpu.update_uniforms(&self.recipe, &self.params);
         }
         Vec::new()
@@ -3117,7 +3160,10 @@ impl egui_wgpu::CallbackTrait for ViewportPaintCallback {
         render_pass: &mut wgpu::RenderPass<'static>,
         resources: &egui_wgpu::CallbackResources,
     ) {
-        if let Some(gpu) = resources.get::<GpuPhotoResources>() {
+        if let Some(gpu) = resources
+            .get::<GpuPhotoResources>()
+            .filter(|g| g.source_id == self.photo_id)
+        {
             if let Some(bg) = &gpu.bind_group {
                 render_pass.set_pipeline(&gpu.viewport_pipeline);
                 render_pass.set_bind_group(0, bg, &[]);
@@ -3355,5 +3401,55 @@ mod tests {
             "Luminance mask with lum_max=1.0 must fully darken pure white, got {}",
             out_lm[0]
         );
+    }
+}
+
+#[cfg(test)]
+mod delivery_tests {
+    use super::*;
+    const FULL: [f32; 4] = [0., 0., 1., 1.];
+
+    #[test]
+    fn fourfold_reduction_averages_in_linear_light_at_any_phase() -> Result<()> {
+        let mut gpu = HeadlessGpu::new()?;
+        let recipe = Recipe::default();
+        for phase in 0..3 {
+            let data: Vec<_> = (0..6400 * 320).flat_map(|x| {
+                let c = if matches!((x + phase) % 4, 1 | 2) {255u8} else {0};
+                [c,c,c,255]
+            }).collect();
+            let source = DecodedImage::from_srgb_rgba8(6400,320,&data);
+            let out = gpu.res.render_offscreen(&source, &recipe, None, 1600,80,FULL)?;
+            let deep = gpu.res.render_offscreen_u16(&source, &recipe, None, 1600,80,FULL)?;
+            let cached = gpu.render_cached(phase, &source, &recipe, None, 1600,80,FULL,None,false,None)?.0;
+            let mean = |rgba: &[u8]| rgba.chunks_exact(4).map(|p| p[0] as f64).sum::<f64>() / (1600.*80.);
+            let mean16 = deep.chunks_exact(4).map(|p| p[0] as f64).sum::<f64>() / (1600.*80.*257.);
+            let values = [mean(&out), mean16, mean(&cached)];
+            println!("phase {phase}, 8-bit, 16-bit and cached red channel means: {values:?}");
+            for v in values {
+                assert!((v - 187.52).abs() < 1., "phase={phase}, mean={v}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn absent_model_is_reported_separately_for_both_output_depths() -> Result<()> {
+        let gpu = HeadlessGpu::new()?;
+        let mut r = Recipe::default();
+        r.effects.depth_haze = 45.;
+        let src = DecodedImage::from_srgb_rgba8(48, 32, &[60, 140, 255, 255].repeat(48 * 32));
+        let pack = OnnxPackStatus::default();
+        let a = pack.for_delivery();
+        let b = pack.for_delivery();
+        gpu.res
+            .render_offscreen_with_onnx(&src, &r, None, 48, 32, FULL, None, false, Some(&a))?;
+        gpu.res
+            .render_offscreen_u16_with_onnx(&src, &r, None, 48, 32, FULL, Some(&b))?;
+        for result in [a, b] {
+            assert!(result.delivery_warning().unwrap().contains("深度"));
+            assert!(result.delivery_warning().is_none());
+        }
+        Ok(())
     }
 }

@@ -883,6 +883,74 @@ impl Recipe {
     }
 }
 
+pub(crate) fn rotate_point([x, y]: [f32; 2], turns: u8) -> [f32; 2] {
+    match turns % 4 {
+        1 => [1. - y, x],
+        2 => [1. - x, 1. - y],
+        3 => [y, 1. - x],
+        _ => [x, y],
+    }
+}
+pub(crate) fn rotate_box([x, y, w, h]: [f32; 4], steps: u8) -> [f32; 4] {
+    let [x1, y1] = rotate_point([x, y], steps);
+    let [x2, y2] = rotate_point([x + w, y + h], steps);
+    let (w, h) = if steps % 2 == 1 { (h, w) } else { (w, h) };
+    [x1.min(x2).max(0.), y1.min(y2).max(0.), w, h]
+}
+
+/// Masks, heal points and the crop box are in post-turn coordinates.
+/// Inpainting is in source coordinates and must stay unchanged.
+pub(crate) fn rotate_recipe(recipe: &mut Recipe, steps: u8) {
+    let steps = steps % 4;
+    if steps == 0 {
+        return;
+    }
+    let old = recipe.geometry.clone();
+    let g = &mut recipe.geometry;
+    g.turn = (g.turn + steps) % 4;
+    g.crop = g.crop.map(|c| rotate_box(c, steps));
+    for _ in 0..steps {
+        std::mem::swap(&mut g.flip_h, &mut g.flip_v);
+        (g.horizontal, g.vertical) = (-g.vertical, g.horizontal);
+    }
+    remap_local_edits(recipe, &old);
+}
+
+pub(crate) fn remap_local_edits(recipe: &mut Recipe, old: &Geometry) {
+    let new = &recipe.geometry;
+    let steps = (new.turn + 4 - old.turn % 4) % 4;
+    if steps == 0 && (new.flip_h, new.flip_v) == (old.flip_h, old.flip_v) {
+        return;
+    }
+    let flip = |mut p: [f32; 2], g: &Geometry| {
+        if g.flip_h {
+            p[0] = 1. - p[0];
+        }
+        if g.flip_v {
+            p[1] = 1. - p[1];
+        }
+        p
+    };
+    let map = |p| flip(rotate_point(flip(p, old), steps), new);
+    for layer in &mut recipe.layers {
+        layer.start = map(layer.start);
+        layer.end = map(layer.end);
+        layer.center = map(layer.center);
+        if steps % 2 == 1 {
+            layer.radius.swap(0, 1);
+        }
+        for stroke in &mut layer.strokes {
+            for p in &mut stroke.points {
+                *p = map(*p);
+            }
+        }
+    }
+    for spot in &mut recipe.spots {
+        spot.dst = map(spot.dst);
+        spot.src = map(spot.src);
+    }
+}
+
 /// Merge `candidate` onto `current` while strictly preserving any locked sections.
 pub fn merge_preserving_locks(current: &Recipe, candidate: &Recipe, locks: &[String]) -> Recipe {
     if locks.is_empty() {
@@ -923,6 +991,9 @@ pub fn merge_preserving_locks(current: &Recipe, candidate: &Recipe, locks: &[Str
     }
     if locked("crop") {
         out.geometry = current.geometry.clone();
+        if !locked("layers") {
+            remap_local_edits(&mut out, &candidate.geometry);
+        }
     }
     if locked("look") {
         out.look = current.look.clone();
@@ -931,6 +1002,7 @@ pub fn merge_preserving_locks(current: &Recipe, candidate: &Recipe, locks: &[Str
         out.layers = current.layers.clone();
         out.spots = current.spots.clone();
         out.inpaint_strokes = current.inpaint_strokes.clone();
+        remap_local_edits(&mut out, &current.geometry);
     }
     out
 }
@@ -1073,6 +1145,7 @@ fn pair_field(obj: &serde_json::Map<String, Value>, key: &str) -> Result<Option<
 }
 
 /// Apply an AI or scripted `adjust` tool call onto a Recipe, enforcing locks and bounds.
+#[cfg(test)]
 pub fn apply_adjust(recipe: &Recipe, args: &Value, locks: &[String]) -> Result<(Recipe, String)> {
     apply_adjust_with_meta(recipe, args, locks, None)
 }
@@ -1687,9 +1760,11 @@ pub fn apply_compose(recipe: &Recipe, args: &Value, locks: &[String]) -> Result<
         if t > 3 {
             bail!("turn 需为 0..3");
         }
-        next.geometry.turn = t as u8;
+        let steps = (t as u8 + 4 - recipe.geometry.turn % 4) % 4;
+        rotate_recipe(&mut next, steps);
         notes.push(format!("旋转 {}°", t * 90));
     }
+    let prior = next.geometry.clone();
     if let Some(b) = obj.get("flipH").and_then(|v| v.as_bool()) {
         next.geometry.flip_h = b;
         notes.push(if b { "水平翻转" } else { "取消水平翻转" }.into());
@@ -1698,6 +1773,7 @@ pub fn apply_compose(recipe: &Recipe, args: &Value, locks: &[String]) -> Result<
         next.geometry.flip_v = b;
         notes.push(if b { "垂直翻转" } else { "取消垂直翻转" }.into());
     }
+    remap_local_edits(&mut next, &prior);
     if let Some(v) = f32_field(obj, "vertical", -100.0, 100.0)? {
         next.geometry.vertical = v;
         notes.push(format!("垂直透视 {v:+.0}"));

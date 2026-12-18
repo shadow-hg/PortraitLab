@@ -22,12 +22,14 @@ pub(super) struct Safety {
     pub(super) pending: usize,
     pub(super) conflict: Option<String>,
     pub(super) failures: Vec<(i64, String)>,
+    pub(super) degraded: Vec<(i64, String)>,
 }
 
 pub(super) struct Delivery {
     pub(super) ok: usize,
     pub(super) total: usize,
     pub(super) failures: Vec<(i64, String)>,
+    pub(super) degraded: Vec<(i64, String)>,
     pub(super) cancelled: bool,
     pub(super) dir: PathBuf,
 }
@@ -120,6 +122,8 @@ impl PortraitApp {
         }
         if self.guard.pending > 0
             || (self.view == ViewMode::Library && self.guard.archived > 0)
+            || !self.bulk.failures.is_empty()
+            || !self.guard.degraded.is_empty()
             || !self.guard.failures.is_empty()
         {
             egui::TopBottomPanel::bottom("safety_status").show(ctx, |ui| {
@@ -143,6 +147,48 @@ impl PortraitApp {
                             Ok(_) => self.refresh_catalog(),
                             Err(e) => self.notify(ctx, e.to_string()),
                         }
+                    }
+                    if !self.bulk.failures.is_empty() {
+                        ui.menu_button(
+                            format!("{} 张写入失败", self.bulk.failures.len()),
+                            |ui| {
+                                egui::ScrollArea::vertical()
+                                    .max_height(210.)
+                                    .show(ui, |ui| {
+                                        for (id, reason) in &self.bulk.failures {
+                                            ui.label(format!("#{id}  {reason}"));
+                                        }
+                                    });
+                                if ui.button("选中失败项").clicked() {
+                                    self.selected_ids =
+                                        self.bulk.failures.iter().map(|p| p.0).collect();
+                                    self.clear_library_filters();
+                                    self.view = ViewMode::Library;
+                                    ui.close_menu();
+                                }
+                                if ui.button("关闭提示").clicked() {
+                                    self.bulk.failures.clear();
+                                }
+                            },
+                        );
+                    }
+                    if !self.guard.degraded.is_empty() {
+                        ui.menu_button(format!("{} 张已导出 · 效果降级",self.guard.degraded.len()),|ui| {
+                            egui::ScrollArea::vertical().max_height(210.).show(ui,|ui| {
+                                for (id, reason) in &self.guard.degraded {
+                                    ui.label(format!("#{id}  {reason}"));
+                                }
+                            });
+                            if ui.button("选中降级项并重新导出").clicked() {
+                                self.selected_ids = self.guard.degraded.iter().map(|p|p.0).collect();
+                                self.clear_library_filters();
+                                self.export_scope = ExportScope::Selected;
+                                self.guard.preflight = None;
+                                self.show_export = true;
+                                ui.close_menu();
+                            }
+                            if ui.button("关闭提示").clicked() { self.guard.degraded.clear(); }
+                        });
                     }
                     if !self.guard.failures.is_empty() {
                         ui.menu_button(
@@ -255,7 +301,23 @@ impl PortraitApp {
                         ui.add_enabled(false, egui::Button::new(label))
                             .on_disabled_hover_text("仅单张照片支持预览。处理多张照片时，请选择「只点评」或「直接应用」。");
                     } else {
-                        ui.selectable_value(&mut policy.mode, m, label);
+                        let selected = policy.mode == m;
+                        let text = if selected {
+                            egui::RichText::new(label).color(INK).strong()
+                        } else {
+                            egui::RichText::new(label).color(INK_SUB)
+                        };
+                        let choice = ui.radio_value(&mut policy.mode, m, text);
+                        if choice.changed() {
+                            self.include_prior_session = false;
+                        }
+                        if policy.mode == m {
+                            ui.painter().hline(
+                                choice.rect.x_range(),
+                                choice.rect.bottom() + 1.,
+                                Stroke::new(2.0_f32, ACCENT),
+                            );
+                        }
                     }
                 }
                 if policy.mode != Mode::Advice {
@@ -269,11 +331,8 @@ impl PortraitApp {
                 ui.horizontal_wrapped(|ui| {
                     for (i, label) in ["已选", "当前目录", "全图库"].into_iter().enumerate()
                     {
-                        if ui
-                            .selectable_value(&mut self.guard.scope, i, label)
-                            .changed()
-                        {
-                            self.consented_scopes.clear();
+                        if ui.radio_value(&mut self.guard.scope, i, label).changed() {
+                            self.include_prior_session = false;
                         }
                     }
                     ui.label(format!("{} 张", self.ai_targets().len()));
@@ -393,10 +452,10 @@ fn check_sources(
             continue;
         }
         if let Some(plan) = &p.recipe.stack {
-            if p.hash != plan.base
+            if !cat.matches_source(&p, &plan.base)
                 || plan.frames.iter().any(|(id, hash)| {
                     !cat.get_photo(*id)
-                        .is_ok_and(|src| src.hash == *hash && src.disk_path().is_file())
+                        .is_ok_and(|src| cat.matches_source(&src, hash) && src.disk_path().is_file())
                 })
             {
                 issues.push(format!("{} · 合成来源变更或缺失", p.name));

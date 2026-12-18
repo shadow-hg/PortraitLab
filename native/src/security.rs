@@ -1,5 +1,6 @@
-use anyhow::{bail, Result};
+#[cfg(windows)]
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use anyhow::{bail, Result};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use url::{Host, Url};
@@ -190,6 +191,7 @@ pub fn scrub_secret(text: &str, secret: &str) -> String {
 }
 
 /// Bind encrypted secret to normalized provider URL so modifying `url` in SQLite cannot redirect a saved key.
+#[cfg(windows)]
 fn url_entropy(provider_url: &str) -> Vec<u8> {
     let norm = provider_url.trim().trim_end_matches('/').to_ascii_lowercase();
     format!("PortraitLab::DPAPI::v2::{norm}").into_bytes()

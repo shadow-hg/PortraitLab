@@ -1,3 +1,6 @@
+mod bulk;
+mod compare;
+mod jobs;
 mod safety;
 use safety::*;
 mod develop;
@@ -15,7 +18,7 @@ use crate::catalog::{
 use crate::gpu::{effective_dimensions, GpuPhotoResources, HeadlessGpu, LutUniformInfo};
 use crate::harness::{detect_scene_bucket, spawn_harness, HarnessEvent, HarnessRequest};
 use crate::image_io::{
-    apply_text_watermark_rgba8, auto_develop_suggestion, compute_aesthetic_stats,
+    apply_text_watermark_rgba8, auto_develop_suggestion, compute_aesthetic_stats_with_skin_mask,
     compute_histogram, decode_photo, encode_jpeg_bytes, export_atomic_highbit, extract_raw_exif,
     extract_raw_fast_preview, lookup_lensfun_profile, parse_cube_lut, read_exif,
     unique_export_path, AestheticStats, DecodedImage, HistogramStats, PhotoMeta,
@@ -28,13 +31,12 @@ use crate::security::{
 use crate::ui::icons::{
     bold_font, ghost_button, icon_button, nav_tab, paint_icon, primary_button, pro_slider,
     segmented_control, truncate_to_width, Icon, ACCENT, BG_CARD, BG_HEADER, BG_INPUT, BG_PANEL,
-    BG_SIDEBAR, BG_STAGE, DISABLED, ERR, FONT_LG, FONT_MD, FONT_SM, FONT_XS, INK, INK_SUB, LINE,
-    LINE_DARK, LINE_SUBTLE, MUTED, OK, SEL_BG, SEL_TEXT, WARN,
+    BG_SIDEBAR, BG_STAGE, ERR, FONT_LG, FONT_MD, FONT_SM, FONT_XS, INK, INK_SUB, LINE, LINE_DARK,
+    LINE_SUBTLE, MUTED, OK, SEL_BG, SEL_TEXT, WARN,
 };
 use crate::vision::{
-    analyze_photo_culling, apply_inpaint_regions_with_onnx, compute_vision_maps_oriented,
-    compute_visual_embedding, onnx_last_error, score_semantic_query, solve_reference_recipe,
-    OnnxPackStatus, SemanticRegionStats, VisionMaps,
+    analyze_photo_culling, compute_vision_maps_oriented, compute_visual_embedding, onnx_last_error,
+    score_semantic_query, solve_reference_recipe, OnnxPackStatus, SemanticRegionStats, VisionMaps,
 };
 use egui::{
     Color32, ColorImage, CornerRadius, FontId, Margin, Pos2, Rect, Sense, Stroke, TextureHandle,
@@ -123,6 +125,7 @@ fn source_changed(a: &Recipe, b: &Recipe) -> bool {
 
 pub struct PortraitApp {
     guard: Safety,
+    bulk: bulk::Bulk,
 
     pub catalog: Catalog,
     pub shared_gpu: (Arc<wgpu::Device>, Arc<wgpu::Queue>),
@@ -179,7 +182,11 @@ pub struct PortraitApp {
     pub clipboard_recipe: Option<Recipe>,
 
     pub active_decoded: Option<Arc<DecodedImage>>,
-    pub decode_lru: VecDeque<(i64, Arc<DecodedImage>)>,
+    pub decode_lru: VecDeque<(i64, String, Arc<DecodedImage>)>,
+    // One running full-frame operation, one pending per kind.
+    decode_lane: jobs::Latest,
+    vision_lane: jobs::Latest,
+    fast_lane: jobs::Latest,
     pub active_decode_error: Option<String>,
     pub active_lut_info: Option<LutUniformInfo>,
     pub decode_seq: u64,
@@ -190,7 +197,8 @@ pub struct PortraitApp {
     // Async background inpaint so big photos never freeze UI thread
     pub inpaint_seq: u64,
     pub inpaint_busy: bool,
-    pub inpaint_rx: Option<mpsc::Receiver<(u64, i64, Result<(DecodedImage, VisionMaps), String>)>>,
+    pub inpaint_rx:
+        Option<mpsc::Receiver<(u64, i64, Result<(Arc<DecodedImage>, VisionMaps), String>)>>,
     vision_cancel: Option<Arc<AtomicBool>>,
 
     // High-res compare view textures for real 200% focus inspection
@@ -198,7 +206,7 @@ pub struct PortraitApp {
     pub compare_hires_order: VecDeque<String>,
     pub compare_hires_loading: HashSet<String>,
     compare_hires_failed: HashSet<String>,
-    pub compare_hires_req_tx: mpsc::SyncSender<(i64, String)>,
+    compare_hires_req_tx: mpsc::SyncSender<compare::Request>,
     pub compare_hires_res_rx: mpsc::Receiver<(String, Option<ColorImage>)>,
 
     pub histogram: HistogramStats,
@@ -219,6 +227,7 @@ pub struct PortraitApp {
     pub dragging_split: bool,
     pub zoom: f32,
     pub pan: [f32; 2],
+    compare_native: bool,
     pub compare_zoom: f32,
     pub compare_pan: [f32; 2],
 
@@ -253,7 +262,7 @@ pub struct PortraitApp {
     pub thumb_order: VecDeque<String>,
     pub failed_thumbs: HashSet<String>,
     pub thumb_loading: HashSet<String>,
-    pub thumb_req_tx: mpsc::SyncSender<Arc<LibraryItem>>,
+    thumb_req_tx: mpsc::SyncSender<(Arc<LibraryItem>, OnnxPackStatus, String)>,
     pub thumb_res_rx: mpsc::Receiver<(String, Option<ColorImage>)>,
 
     pub import_task: Option<ImportTask>,
@@ -298,12 +307,12 @@ pub struct PortraitApp {
     pub reference_thumb: Option<TextureHandle>,
     pub candidate_photo: Option<i64>,
     pub ai_candidates: Vec<(String, Recipe)>,
-    pub ai_active_candidate: Option<usize>,
+    pub candidate_thumbs: Vec<TextureHandle>,
     pub last_ai_baseline: Option<(i64, String, Recipe)>,
     pub ai_preview_overlay: Option<(i64, Recipe)>,
 
     pub workspace_mode: bool,
-    pub consented_scopes: HashSet<(String, String, bool, bool)>,
+    pub include_prior_session: bool,
     pub pending_consent_prompt: Option<String>,
     session: Session,
     browser: sessions::SessionBrowser,
@@ -415,41 +424,58 @@ impl PortraitApp {
         let model_scan = Some(models::scan_background(catalog.root_dir.clone()));
 
         // A fast scroll must not queue the entire library. Visible cards retry on repaint.
-        let thumb_dir = catalog.thumb_dir.clone();
-        let (thumb_req_tx, thumb_req_rx) = mpsc::sync_channel::<Arc<LibraryItem>>(4);
+        let thumb_root = catalog.root_dir.clone();
+        let thumb_gpu = shared_gpu.clone();
+        let (thumb_req_tx, thumb_req_rx) =
+            mpsc::sync_channel::<(Arc<LibraryItem>, OnnxPackStatus, String)>(4);
         let (thumb_res_tx, thumb_res_rx) = mpsc::channel::<(String, Option<ColorImage>)>();
         std::thread::spawn(move || {
-            while let Ok(photo) = thumb_req_rx.recv() {
+            let Ok(db) = Catalog::open(thumb_root) else {
+                return;
+            };
+            let gpu = HeadlessGpu::from_shared(thumb_gpu.0, thumb_gpu.1);
+            while let Ok((photo, models, key)) = thumb_req_rx.recv() {
                 // One corrupt file must not take the entire thumbnail worker down.
-                let ci = std::panic::catch_unwind(|| photo.load_thumb(&thumb_dir))
+                let ci = std::panic::catch_unwind(std::panic::AssertUnwindSafe(||
+                    jobs::thumbnail(&photo, &db, &gpu, &models)))
                     .ok()
                     .and_then(Result::ok)
                     .map(|rgba| {
                         let (w, h) = rgba.dimensions();
                         ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba)
                     });
-                if thumb_res_tx.send((photo.thumb_key(), ci)).is_err() {
+                if thumb_res_tx.send((key, ci)).is_err() {
                     break;
                 }
             }
         });
 
-        // Dedicated background high-res decoder for Compare View 200% focus inspection
-        let (compare_hires_req_tx, compare_hires_req_rx) = mpsc::sync_channel::<(i64, String)>(4);
+        // Keep heavy comparison rendering serial and bound the queued work.
+        let (compare_hires_req_tx, compare_hires_req_rx) =
+            mpsc::sync_channel::<compare::Request>(4);
         let (compare_hires_res_tx, compare_hires_res_rx) = mpsc::channel();
         let compare_root = catalog.root_dir.clone();
         let device = shared_gpu.clone();
         std::thread::spawn(move || {
             let gpu = HeadlessGpu::from_shared(device.0, device.1);
-            while let Ok((id, key)) = compare_hires_req_rx.recv() {
+            while let Ok(compare::Request {
+                photo,
+                key,
+                window,
+                models,
+            }) = compare_hires_req_rx.recv()
+            {
                 let run = || -> anyhow::Result<ColorImage> {
                     let db = Catalog::open(compare_root.clone())?;
-                    let p = db.get_photo(id)?;
+                    let _permit = (window.is_some() || photo.raw).then(jobs::full_frame);
+                    let p = db.get_photo(photo.id)?;
+                    anyhow::ensure!(p.hash == photo.hash && p.rev == photo.rev, "照片版本已更新");
+                    db.verify_source(&p)?;
                     let src = crate::stack::decode(
                         &db,
                         &p,
                         p.recipe.stack.as_ref(),
-                        Some(2560),
+                        window.is_none().then_some(2560),
                         &AtomicBool::new(false),
                     )?;
                     let lut = if let Some(look) = p.recipe.look.as_ref().filter(|l| l.enabled) {
@@ -463,17 +489,24 @@ impl PortraitApp {
                         None
                     };
                     let (w, h) = effective_dimensions(src.width, src.height, &p.recipe.geometry);
-                    let pack = OnnxPackStatus::for_task(&compare_root);
+                    if window.is_some() {
+                        anyhow::ensure!(
+                            src.width >= src.orig_width && src.height >= src.orig_height,
+                            "仅能读取代理预览"
+                        );
+                    }
+                    let (w, h, view) =
+                        window.map_or((w, h, [0., 0., 1., 1.]), |v| v.viewport(w, h));
                     let rgba = gpu.res.render_offscreen_with_onnx(
                         &src,
                         &p.recipe,
                         lut.as_ref(),
                         w,
                         h,
-                        [0., 0., 1., 1.],
+                        view,
                         None,
                         false,
-                        Some(&pack),
+                        Some(&models),
                     )?;
                     Ok(ColorImage::from_rgba_unmultiplied(
                         [w as usize, h as usize],
@@ -491,6 +524,7 @@ impl PortraitApp {
 
         let mut app = Self {
             guard: Safety::default(),
+            bulk: bulk::Bulk::default(),
             catalog,
             shared_gpu,
             viewport_is_srgb,
@@ -543,6 +577,9 @@ impl PortraitApp {
             clipboard_recipe: None,
             active_decoded: None,
             decode_lru: VecDeque::new(),
+            decode_lane: Default::default(),
+            vision_lane: Default::default(),
+            fast_lane: Default::default(),
             active_decode_error: None,
             active_lut_info: None,
             decode_seq: 0,
@@ -575,6 +612,7 @@ impl PortraitApp {
             dragging_split: false,
             zoom: 1.0,
             pan: [0.0, 0.0],
+            compare_native: false,
             compare_zoom: 1.0,
             compare_pan: [0.0, 0.0],
             canvas_tool: CanvasTool::Pan,
@@ -647,11 +685,11 @@ impl PortraitApp {
             reference_thumb: None,
             candidate_photo: None,
             ai_candidates: Vec::new(),
-            ai_active_candidate: None,
+            candidate_thumbs: Vec::new(),
             last_ai_baseline: None,
             ai_preview_overlay: None,
             workspace_mode: false,
-            consented_scopes: HashSet::new(),
+            include_prior_session: false,
             pending_consent_prompt: None,
             session: Session::new(None),
             browser: Default::default(),
@@ -727,6 +765,11 @@ impl PortraitApp {
     }
 
     fn apply_library(&mut self, photos: Vec<Arc<LibraryItem>>) {
+        self.last_batch_id = self.catalog.latest_batch_id();
+        self.bulk.count = self
+            .last_batch_id
+            .as_deref()
+            .map_or(0, |id| self.catalog.batch_size(id));
         self.guard.archived = self.catalog.archived_count();
         self.guard.pending = self.catalog.pending_sidecars(false);
         self.visible_cache = None;
@@ -744,6 +787,12 @@ impl PortraitApp {
                     .is_some_and(|p| p.id == id && p.hash != row.hash)
                 {
                     self.deactivate_decoder();
+                    self.guard.preview_id = None;
+                    self.guard.pending_recipe = None;
+                    self.ai_roi = None;
+                    self.ai_preview_overlay = None;
+                    self.ai_candidates.clear();
+                    self.candidate_thumbs.clear();
                 }
                 if !self.draft_dirty {
                     self.draft = row.recipe.clone();
@@ -782,6 +831,10 @@ impl PortraitApp {
         let Some(bid) = self.last_batch_id.clone() else {
             return;
         };
+        self.commit_draft_if_dirty_with_frame("撤销前保存", Some(frame));
+        if self.draft_dirty {
+            return;
+        }
         self.last_ai_baseline = None;
         self.ai_preview_overlay = None;
         match self.catalog.undo_batch(&bid) {
@@ -801,7 +854,7 @@ impl PortraitApp {
                 self.notify(
                     ctx,
                     format!(
-                        "已撤销上轮批次：恢复 {} 张（保护/跳过 {} 张）",
+                        "已撤销上轮批次，恢复 {} 张，跳过 {} 张",
                         res.restored, res.skipped
                     ),
                 );
@@ -848,7 +901,7 @@ impl PortraitApp {
                 }
                 if !self.state_filter.is_empty() {
                     if self.state_filter == "已修" {
-                        if p.rev == 0 {
+                        if !p.edited {
                             return false;
                         }
                     } else if p.state != self.state_filter {
@@ -892,8 +945,9 @@ impl PortraitApp {
                         .stars
                         .cmp(&b.stars)
                         .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
-                    LibrarySort::Edited => (a.rev > 0)
-                        .cmp(&(b.rev > 0))
+                    LibrarySort::Edited => a
+                        .edited
+                        .cmp(&b.edited)
                         .then_with(|| a.rev.cmp(&b.rev))
                         .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
                 };
@@ -1002,67 +1056,16 @@ impl PortraitApp {
         }
     }
 
-    pub fn batch_sync_selected(&mut self, ctx: &egui::Context) {
-        let Some(src_row) = self.active_photo.clone() else {
-            return;
-        };
-        let targets: Vec<i64> = self
-            .selected_ids
-            .iter()
-            .copied()
-            .filter(|id| *id != src_row.id)
-            .collect();
-        if targets.is_empty() {
-            self.notify(ctx, "请多选至少 2 张照片后再同步样式");
-            return;
-        }
-        self.commit_draft_if_dirty("手动调整");
-        if self.draft_dirty {
-            return;
-        }
-        let src_recipe = self.draft.clone();
-        let batch_id = uuid::Uuid::new_v4().to_string();
-        let mut applied = 0usize;
-        let mut skipped = 0usize;
-        for tid in targets {
-            let Ok(target) = self.catalog.get_photo(tid) else {
-                skipped += 1;
-                continue;
-            };
-            if target.state == "已确认" || target.state == "跳过" {
-                skipped += 1;
-                continue;
-            }
-            let next = apply_style_from(&target.recipe, &src_recipe, &[], &target.locks);
-            if self
-                .catalog
-                .save_recipe(
-                    tid,
-                    target.rev,
-                    &next,
-                    &format!("同步「{}」的风格", src_row.name),
-                    Some(&batch_id),
-                )
-                .is_ok()
-            {
-                applied += 1;
-            } else {
-                skipped += 1;
-            }
-        }
-        if applied > 0 {
-            self.last_batch_id = Some(batch_id);
-        }
-        self.refresh_catalog();
-        self.notify(
-            ctx,
-            format!(
-                "已同步样式到 {applied} 张照片（保护/跳过 {skipped} 张，可在顶栏一键撤销批次）"
-            ),
-        );
-    }
-
     fn deactivate_decoder(&mut self) {
+        self.decode_lane.clear();
+        self.fast_lane.clear();
+        self.vision_lane.clear();
+        self.develop.full_rx = None;
+        self.inpaint_rx = None;
+        self.inpaint_busy = false;
+        if let Some(cancel) = self.vision_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
         self.decode_seq = self.decode_seq.wrapping_add(1);
         self.decode_rx = None;
         self.fast_raw_rx = None;
@@ -1082,6 +1085,8 @@ impl PortraitApp {
         let Ok(row) = self.catalog.get_photo(id) else {
             return;
         };
+        self.deactivate_decoder();
+        self.active_sem_stats = Default::default();
         self.develop.view_turn = 0;
         self.develop.requested_maps = 0;
         self.develop.full_attempt = None;
@@ -1105,7 +1110,7 @@ impl PortraitApp {
         self.ai_roi = None;
         self.ai_roi_archived = false;
         self.ai_candidates.clear();
-        self.ai_active_candidate = None;
+        self.candidate_thumbs.clear();
         self.show_original = false;
         self.hold_original = false;
         self.mask_overlay = false;
@@ -1127,9 +1132,22 @@ impl PortraitApp {
         self.view = ViewMode::Develop;
         self.sync_active_lut(frame);
 
-        if let Some(pos) = self.decode_lru.iter().position(|(pid, _)| *pid == id) {
-            if let Some((_, cached)) = self.decode_lru.remove(pos) {
-                self.decode_lru.push_front((id, cached.clone()));
+        self.active_decoded = None;
+        if let Some(rs) = frame.wgpu_render_state() {
+            let mut renderer = rs.renderer.write();
+            if let Some(gpu) = renderer.callback_resources.get_mut::<GpuPhotoResources>() {
+                gpu.clear_source();
+            }
+        }
+
+        if let Some(pos) = self
+            .decode_lru
+            .iter()
+            .position(|(pid, key, _)| *pid == id && *key == row.hash)
+        {
+            if let Some((_, _, cached)) = self.decode_lru.remove(pos) {
+                self.decode_lru
+                    .push_front((id, row.hash.clone(), cached.clone()));
                 self.decoding = false;
                 self.decode_rx = None;
                 self.fast_raw_rx = None;
@@ -1137,14 +1155,6 @@ impl PortraitApp {
                 self.reupload_inpainted_async(frame);
                 self.hist_dirty = true;
                 return;
-            }
-        }
-
-        self.active_decoded = None;
-        if let Some(rs) = frame.wgpu_render_state() {
-            let mut renderer = rs.renderer.write();
-            if let Some(gpu) = renderer.callback_resources.get_mut::<GpuPhotoResources>() {
-                gpu.clear_source();
             }
         }
 
@@ -1161,7 +1171,7 @@ impl PortraitApp {
             let fast_path = path.clone();
             let (ftx, frx) = mpsc::channel();
             self.fast_raw_rx = Some(frx);
-            std::thread::spawn(move || {
+            self.fast_lane.replace(move || {
                 if let Some(fast) = extract_raw_fast_preview(&fast_path, 1600) {
                     let _ = ftx.send((seq, id, fast));
                 }
@@ -1170,15 +1180,15 @@ impl PortraitApp {
             self.fast_raw_rx = None;
         }
 
-        std::thread::spawn(move || {
+        self.decode_lane.replace(move || {
             let res = std::panic::catch_unwind(|| {
+                let _permit = row.raw.then(jobs::full_frame);
                 decode_photo(&path, Some(2560)).map(|decoded| (decoded, read_exif(&path)))
             })
             .map_err(|_| "解码器异常，请检查原片完整性".to_owned())
             .and_then(|result| result.map_err(|e| e.to_string()));
             let ok = res.is_ok();
-            let _ = tx.send((seq, id, res));
-            if ok {
+            if tx.send((seq, id, res)).is_ok() && ok {
                 if let Ok(cat) = Catalog::open(root) {
                     let _ = cat.remember_source(&key, &path);
                 }
@@ -1193,6 +1203,9 @@ impl PortraitApp {
         img: &DecodedImage,
         vm: Option<&VisionMaps>,
     ) {
+        self.develop.parsed_map = vm
+            .filter(|v| v.stats.parsed && v.stats.face_count > 0)
+            .cloned();
         if let Some(v) = vm {
             self.active_sem_stats = v.stats.clone();
             self.develop.bounds = v.face_bounds.clone();
@@ -1223,15 +1236,17 @@ impl PortraitApp {
         }
     }
 
-    fn preview_models(&self) -> OnnxPackStatus {
-        let current = self
-            .ai_preview_overlay
+    fn preview_recipe(&self) -> &Recipe {
+        self.ai_preview_overlay
             .as_ref()
             .filter(|(id, _)| Some(*id) == self.active_id)
             .map(|(_, r)| r)
-            .unwrap_or(&self.draft);
+            .unwrap_or(&self.draft)
+    }
+
+    fn preview_models(&self) -> OnnxPackStatus {
         self.onnx_status.for_edit(
-            current,
+            self.preview_recipe(),
             self.develop.portrait_open && self.show_inspector && self.tab == InspectorTab::Adjust,
         )
     }
@@ -1257,6 +1272,7 @@ impl PortraitApp {
         }
         let onnx = self.preview_models();
         self.develop.requested_maps = onnx.map_bits();
+        self.develop.requested_orientation = (turn, flip_h, flip_v);
         let has_onnx_vision = self.develop.requested_maps != 0;
         if strokes.is_empty() && !has_onnx_vision && plan.is_none() {
             let vm = compute_vision_maps_oriented(&base, None, turn, flip_h, flip_v);
@@ -1266,7 +1282,15 @@ impl PortraitApp {
             return;
         }
         // Upload fast heuristic preview immediately so canvas never stays blank while ONNX/inpaint runs
-        if strokes.is_empty() {
+        if strokes.is_empty()
+            || frame.wgpu_render_state().is_some_and(|rs| {
+                rs.renderer
+                    .read()
+                    .callback_resources
+                    .get::<GpuPhotoResources>()
+                    .is_none_or(|gpu| gpu.source_id != pid)
+            })
+        {
             let fast_vm = compute_vision_maps_oriented(&base, None, turn, flip_h, flip_v);
             self.upload_active_with_vision(frame, pid, &base, Some(&fast_vm));
         }
@@ -1278,24 +1302,30 @@ impl PortraitApp {
         let root = self.catalog.root_dir.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         self.vision_cancel = Some(cancel.clone());
-        std::thread::spawn(move || {
+        self.vision_lane.replace(move || {
             let run = || -> anyhow::Result<_> {
+                let large = base.width.max(base.height) > 2560 || plan.is_some();
+                let _permit = large.then(jobs::full_frame);
+                anyhow::ensure!(!cancel.load(Ordering::Acquire), "已取消");
                 let src = if let Some(p) = plan {
                     let db = Catalog::open(root)?;
-                    crate::stack::decode(
+                    Arc::new(crate::stack::decode(
                         &db,
                         &db.get_photo(pid)?,
                         Some(&p),
                         Some(base.width.max(base.height)),
                         &cancel,
-                    )?
+                    )?)
                 } else {
-                    (*base).clone()
+                    base
                 };
                 let img = if strokes.is_empty() {
                     src
                 } else {
-                    apply_inpaint_regions_with_onnx(&src, &strokes, Some(&onnx))
+                    Arc::new(
+                        crate::vision::inpaint_cancellable(&src, &strokes, Some(&onnx), &cancel)
+                            .ok_or_else(|| anyhow::anyhow!("已取消"))?,
+                    )
                 };
                 if cancel.load(Ordering::Relaxed) {
                     anyhow::bail!("已取消");
@@ -1371,7 +1401,29 @@ impl PortraitApp {
             .clamp(48.0, 224.0) as u32;
         if let Ok(rgba) = gpu.render_histogram_active(active_recipe, w, h) {
             self.histogram = compute_histogram(&rgba);
-            self.aesthetics = compute_aesthetic_stats(&rgba, w, h);
+            // Only semantic skin associated with a detected person contributes.
+            // An absent detector must not turn warm scenery into a skin warning.
+            let mask = self.develop.parsed_map.as_ref().map(|vm| {
+                crate::harness::local::project_mask(
+                    vm,
+                    active_recipe,
+                    [src.width, src.height],
+                    w,
+                    h,
+                    self.active_person,
+                )
+            });
+            self.aesthetics = compute_aesthetic_stats_with_skin_mask(
+                &rgba,
+                w,
+                h,
+                Some(
+                    mask.as_deref()
+                        .map(|m| (m, w, h))
+                        .unwrap_or((&[0; 4], 1, 1)),
+                ),
+            );
+            self.develop.scope_person = self.active_person;
         }
     }
 
@@ -1379,7 +1431,11 @@ impl PortraitApp {
         self.commit_draft_if_dirty_with_frame(label, None);
     }
 
-    pub fn commit_draft_if_dirty_with_frame(&mut self, label: &str, frame: Option<&eframe::Frame>) {
+    pub fn commit_draft_if_dirty_with_frame(
+        &mut self,
+        label: &str,
+        _frame: Option<&eframe::Frame>,
+    ) {
         if !self.draft_dirty {
             return;
         }
@@ -1393,30 +1449,13 @@ impl PortraitApp {
                 }
                 Ok(saved) => {
                     self.guard.conflict = None;
-                    if let Some(fr) = frame {
-                        if let (Some(src), Some(rs)) =
-                            (&self.active_decoded, fr.wgpu_render_state())
-                        {
-                            let renderer = rs.renderer.read();
-                            if let Some(gpu) =
-                                renderer.callback_resources.get::<GpuPhotoResources>()
-                            {
-                                let (ew, eh) = effective_dimensions(
-                                    src.width,
-                                    src.height,
-                                    &saved.recipe.geometry,
-                                );
-                                let sc = (360.0 / ew.max(eh).max(1) as f32).min(1.0);
-                                let tw = ((ew as f32 * sc).round() as u32).max(1);
-                                let th = ((eh as f32 * sc).round() as u32).max(1);
-                                if let Ok(rgba) = gpu.render_histogram_active(&saved.recipe, tw, th)
-                                {
-                                    if let Ok(jpg) = encode_jpeg_bytes(&rgba, tw, th, 84) {
-                                        self.catalog.save_edited_thumb(&saved, &jpg);
-                                    }
-                                }
-                            }
-                        }
+                    if row.recipe.geometry != saved.recipe.geometry
+                        || row.recipe.optics.distortion != saved.recipe.optics.distortion
+                    {
+                        self.ai_roi = None;
+                    }
+                    if source_changed(&row.recipe, &saved.recipe) {
+                        self.hist_dirty = true;
                     }
                     self.draft = saved.recipe.clone();
                     self.active_photo = Some(saved);
@@ -1610,7 +1649,7 @@ impl PortraitApp {
     }
 
     pub fn start_ai_culling(&mut self, index_only: bool) {
-        if self.cull_rx.is_some() {
+        if self.cull_rx.is_some() || self.bulk.running.is_some() {
             return;
         }
         let ids: Vec<i64> = self
@@ -1668,7 +1707,7 @@ impl PortraitApp {
                             dec.height,
                             &vm,
                         );
-                        cat.set_embed(p.id, &emb)?;
+                        cat.set_embed(&p, &emb)?;
                         indexed += 1;
                         if !index_only {
                             analyzed.push((p, analyze_photo_culling(&dec)));
@@ -1711,7 +1750,7 @@ impl PortraitApp {
                 let mut picks = 0usize;
                 let mut rejects = 0usize;
                 for ((pid, c), (fl, note)) in analyzed.into_iter().zip(flags) {
-                    cat.suggest_cull(pid.id, c.score, &note, fl)?;
+                    cat.suggest_cull(&pid, c.score, &note, fl)?;
                     if fl > 0 {
                         picks += 1;
                     } else if fl < 0 {
@@ -1784,7 +1823,7 @@ impl PortraitApp {
     }
 
     pub fn remove_selected_from_catalog(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
-        if self.draft_dirty || self.ai_rx.is_some() {
+        if self.draft_dirty || self.ai_rx.is_some() || self.bulk.running.is_some() {
             self.notify(ctx, "请先保存当前调整并结束 AI 操作");
             return;
         }
@@ -1953,6 +1992,10 @@ impl PortraitApp {
         dest_dir: PathBuf,
         copy: Option<(i64, PathBuf)>,
     ) {
+        if self.bulk.running.is_some() {
+            self.notify(ctx, "标记或样式同步仍在写入，请在结束后重试");
+            return;
+        }
         if self.export_rx.is_some() {
             return;
         }
@@ -2032,12 +2075,15 @@ impl PortraitApp {
                 let highbit =
                     matches!(format.as_str(), "PNG" | "TIFF") && watermark.trim().is_empty();
                 let mut failures = Vec::new();
+                let mut degraded = Vec::new();
                 for (i, (id, rev)) in targets.into_iter().enumerate() {
+                    let _permit = jobs::full_frame();
                     if cancel.load(Ordering::Relaxed) {
                         break;
                     }
                     let result = cat.get_photo(id).and_then(|photo| {
                         anyhow::ensure!(photo.rev == rev, "导出期间版本已变化，请重新确认");
+                        cat.verify_source(&photo)?;
                         crate::stack::decode(
                             &cat,
                             &photo,
@@ -2118,6 +2164,7 @@ impl PortraitApp {
                         continue;
                     }
 
+                    let onnx = onnx.for_delivery();
                     let exp_res = if highbit {
                         gpu.res
                             .render_offscreen_u16_with_onnx(
@@ -2182,7 +2229,13 @@ impl PortraitApp {
                         break;
                     }
                     match exp_res {
-                        Ok(()) => ok += 1,
+                        Ok(()) => {
+                            if let Some(reason) = onnx.delivery_warning() {
+                                degraded.push((id, format!("{} · {reason}", photo.name)));
+                            } else {
+                                ok += 1;
+                            }
+                        }
                         Err(e) if copy.is_some() => return Err(e),
                         Err(e) => {
                             failures.push((id, e.to_string()));
@@ -2198,6 +2251,7 @@ impl PortraitApp {
                     ok,
                     total,
                     failures,
+                    degraded,
                     cancelled: cancel.load(Ordering::Relaxed),
                     dir: dest_dir,
                 })
@@ -2241,7 +2295,7 @@ impl PortraitApp {
             self.has_saved_key = !enc.is_empty();
         }
         if self.provider_cfg.url != clean_url {
-            self.consented_scopes.clear();
+            self.include_prior_session = false;
         }
         self.provider_cfg = ProviderConfig {
             enabled: true,
@@ -2263,7 +2317,28 @@ impl PortraitApp {
         Ok(format!("已保存并启用 · {}", self.provider_cfg.model))
     }
 
+    fn service_id(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let c = &self.provider_cfg;
+        hex::encode(Sha256::digest(format!(
+            "{}\n{}\n{}",
+            c.protocol.id(),
+            c.url,
+            c.model
+        )))
+    }
+
+    fn refresh_active_metadata(&mut self, row: PhotoRecord) {
+        if let Some(active) = self.active_photo.as_mut() {
+            active.refresh_metadata(&row);
+        }
+    }
+
     pub fn request_ai_run(&mut self, ctx: &egui::Context) {
+        if self.bulk.running.is_some() {
+            self.notify(ctx, "标记或样式同步仍在写入，请在结束后重试");
+            return;
+        }
         if self.ai_rx.is_some() {
             return;
         }
@@ -2280,15 +2355,13 @@ impl PortraitApp {
             self.notify(ctx, "图库暂无照片，请先导入图片");
             return;
         }
-        let scope_key = (
-            self.provider_cfg.url.clone(),
-            self.provider_cfg.model.clone(),
-            self.workspace_mode,
-            self.reference_path.is_some(),
-        );
-        if !is_loopback_url(&self.provider_cfg.url)
-            && (self.workspace_mode || !self.consented_scopes.contains(&scope_key))
-        {
+        if !self.sync_session(ctx) {
+            return;
+        }
+        self.include_prior_session = false;
+        // Consent covers one request only. Keep even loopback destinations
+        // isolated from a transcript previously sent to another service.
+        if !is_loopback_url(&self.provider_cfg.url) || self.session.foreign_to(&self.service_id()) {
             self.pending_consent_prompt = Some(prompt);
             return;
         }
@@ -2322,7 +2395,14 @@ impl PortraitApp {
         if !self.sync_session(ctx) {
             return;
         }
-        let prior_chat = self.session.context();
+        let service = self.service_id();
+        if self.session.foreign_to(&service) && !self.flush_session(ctx) {
+            return;
+        }
+        let prior_chat = self
+            .session
+            .begin_request(service, self.include_prior_session);
+        self.include_prior_session = false;
         self.session.entries.push(ChatEntry {
             kind: "user".into(),
             text: prompt.clone(),
@@ -2330,7 +2410,7 @@ impl PortraitApp {
             photo_id: None,
         });
         self.ai_candidates.clear();
-        self.ai_active_candidate = None;
+        self.candidate_thumbs.clear();
         self.chat_input.clear();
         self.streaming_buf.clear();
         self.ai_step_log.clear();
@@ -2346,7 +2426,14 @@ impl PortraitApp {
         let steer = Arc::new(Mutex::new(Vec::new()));
         let rx = spawn_harness(HarnessRequest {
             policy: self.guard.policy,
-            scope_ids,
+            scope: {
+                let allowed: HashSet<_> = scope_ids.into_iter().collect();
+                self.photos
+                    .iter()
+                    .filter(|p| allowed.contains(&p.id))
+                    .map(|p| (p.id, (p.hash.clone(), p.rev)))
+                    .collect()
+            },
             catalog_root: self.catalog.root_dir.clone(),
             shared_gpu: Some(self.shared_gpu.clone()),
             cfg: self.provider_cfg.clone(),
@@ -2373,6 +2460,7 @@ impl PortraitApp {
     }
 
     pub fn poll_background(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        self.poll_bulk(ctx);
         self.inspect_pixels(ctx, frame);
         self.poll_download(ctx, frame);
         self.poll_series(ctx, frame);
@@ -2494,11 +2582,24 @@ impl PortraitApp {
                                 );
                             }
                             let decoded = Arc::new(decoded);
-                            self.decode_lru.retain(|(id, _)| *id != pid);
+                            self.decode_lru.retain(|(id, _, _)| *id != pid);
                             if decoded.width.max(decoded.height) <= 2560 {
-                                self.decode_lru.push_front((pid, decoded.clone()));
+                                if let Some(row) = self.active_photo.as_ref() {
+                                    self.decode_lru.push_front((
+                                        pid,
+                                        row.hash.clone(),
+                                        decoded.clone(),
+                                    ));
+                                }
                             }
-                            while self.decode_lru.len() > 4 {
+                            while self.decode_lru.len() > 4
+                                || self
+                                    .decode_lru
+                                    .iter()
+                                    .map(|(_, _, img)| img.rgba16f.len() * 2)
+                                    .sum::<usize>()
+                                    > 160 * 1024 * 1024
+                            {
                                 self.decode_lru.pop_back();
                             }
                             self.active_decoded = Some(decoded);
@@ -2554,11 +2655,23 @@ impl PortraitApp {
                         ok,
                         total,
                         failures,
+                        degraded,
                         cancelled,
                         dir,
                     }) => {
                         let fail = failures.len();
-                        let msg = if cancelled {
+                        let partial = degraded.len();
+                        let msg = if partial > 0 {
+                            let status = if cancelled {
+                                "已取消"
+                            } else {
+                                "处理完成"
+                            };
+                            format!(
+                                "{status} · 完整 {ok} · 降级 {partial} · 失败 {fail} · 未处理 {}",
+                                total - ok - fail - partial
+                            )
+                        } else if cancelled {
                             format!(
                                 "已取消 · 成功 {ok} · 失败 {fail} · 未处理 {}",
                                 total - ok - fail
@@ -2576,6 +2689,7 @@ impl PortraitApp {
                             format!("导出完成：成功 {ok} 张，失败 {fail} 张")
                         };
                         self.guard.failures = failures;
+                        self.guard.degraded = degraded;
                         self.notify_with_dir(ctx, msg, dir);
                     }
                     Err(e) if saving => self.notify(ctx, format!("保存副本失败 · {e}")),
@@ -2698,17 +2812,29 @@ impl PortraitApp {
                         self.sync_active_lut(frame);
                     }
                 }
-                HarnessEvent::Candidates(pid, base, cands) => {
+                HarnessEvent::Candidates(pid, base, cands, w, h, images) => {
                     self.guard.candidate_base = Some(base);
                     self.candidate_photo = Some(pid);
                     self.ai_candidates = cands;
-                    self.ai_active_candidate = None;
+                    self.candidate_thumbs = images
+                        .iter()
+                        .enumerate()
+                        .map(|(i, img)| {
+                            let ci =
+                                ColorImage::from_rgba_unmultiplied([w as usize, h as usize], img);
+                            ctx.load_texture(
+                                format!("candidate_{pid}_{i}"),
+                                ci,
+                                TextureOptions::LINEAR,
+                            )
+                        })
+                        .collect();
                 }
                 HarnessEvent::MetaUpdated { photo_id } => {
                     // Metadata-only update (stars/tags/flags/cull): never clobbers recipe batch undo or taste baseline
                     if self.active_id == Some(photo_id) {
                         if let Ok(row) = self.catalog.get_photo(photo_id) {
-                            self.active_photo = Some(row);
+                            self.refresh_active_metadata(row);
                         }
                     }
                     // Refresh the entire library once on the terminal event.
@@ -2824,33 +2950,27 @@ impl PortraitApp {
         }
     }
 
+    fn thumb_key(&self, photo: &LibraryItem) -> String {
+        if photo.edited {
+            format!("{}:{}", photo.thumb_key(), self.onnx_status.cache_bits())
+        } else {
+            photo.thumb_key()
+        }
+    }
+
     pub fn get_or_queue_thumb_for(&mut self, photo: &Arc<LibraryItem>) -> Option<&TextureHandle> {
-        let key = photo.thumb_key();
+        let key = self.thumb_key(photo);
         if self.thumbs.contains_key(&key) {
             return self.thumbs.get(&key);
         }
         if !self.failed_thumbs.contains(&key)
             && !self.thumb_loading.contains(&key)
-            && self.thumb_req_tx.try_send(photo.clone()).is_ok()
-        {
-            self.thumb_loading.insert(key);
-        }
-        self.thumbs.get(&photo.hash)
-    }
-
-    pub fn get_or_queue_compare_hires(&mut self, photo: &LibraryItem) -> Option<&TextureHandle> {
-        let key = format!("{}:{}", photo.id, photo.thumb_key());
-        if self.compare_hires.contains_key(&key) {
-            return self.compare_hires.get(&key);
-        }
-        if !self.compare_hires_loading.contains(&key)
-            && !self.compare_hires_failed.contains(&key)
             && self
-                .compare_hires_req_tx
-                .try_send((photo.id, key.clone()))
+                .thumb_req_tx
+                .try_send((photo.clone(), self.onnx_status.clone(), key.clone()))
                 .is_ok()
         {
-            self.compare_hires_loading.insert(key);
+            self.thumb_loading.insert(key);
         }
         None
     }
@@ -2934,6 +3054,9 @@ impl PortraitApp {
 
 impl eframe::App for PortraitApp {
     fn on_exit(&mut self) {
+        if let Some(job) = &self.bulk.running {
+            job.stop.store(true, Ordering::Release);
+        }
         if let Some(cancel) = &self.vision_cancel {
             cancel.store(true, Ordering::Release);
         }
@@ -2960,7 +3083,7 @@ impl eframe::App for PortraitApp {
             }
         }
 
-        if self.guard_ui(ctx, frame) {
+        if self.bulk_prompt(ctx) || self.guard_ui(ctx, frame) {
             return;
         }
         let dropped: Vec<PathBuf> = ctx.input(|i| {
@@ -3182,6 +3305,7 @@ impl eframe::App for PortraitApp {
                     return;
                 }
                 self.view = ViewMode::Compare;
+                self.compare_native = false;
                 self.compare_zoom = 1.0;
                 self.compare_pan = [0.0, 0.0];
             }
@@ -3189,84 +3313,19 @@ impl eframe::App for PortraitApp {
                 self.selected_ids = self.visible_photos().iter().map(|p| p.id).collect();
                 self.notify(ctx, format!("已全选 {} 张照片", self.selected_ids.len()));
             }
-            if open_selected_dev {
+            if open_selected_dev && self.focus_visible() {
                 if let Some(id) = self.active_id {
                     self.open_photo(id, frame, true);
                 }
             }
             if let Some(st) = star_set {
-                let ids: Vec<i64> =
-                    if self.view == ViewMode::Library && !self.selected_ids.is_empty() {
-                        self.selected_ids.iter().copied().collect()
-                    } else if let Some(id) = self.active_id {
-                        vec![id]
-                    } else {
-                        Vec::new()
-                    };
-                for id in ids {
-                    let _ = self.catalog.set_meta(id, Some(st), None, None, None);
-                }
-                self.refresh_catalog();
-                self.notify(
-                    ctx,
-                    if st == 0 {
-                        "已清除星级".to_string()
-                    } else {
-                        format!("已评定 {st} 星")
-                    },
-                );
+                self.mark(ctx, bulk::Action::Stars(st));
+            } else if let Some(fl) = flag_set {
+                self.mark(ctx, bulk::Action::Flag(fl));
+            } else if let Some(cl) = color_toggle {
+                self.mark(ctx, bulk::Action::Color(cl.to_owned()));
             }
-            if let Some(fl) = flag_set {
-                let ids: Vec<i64> =
-                    if self.view == ViewMode::Library && !self.selected_ids.is_empty() {
-                        self.selected_ids.iter().copied().collect()
-                    } else if let Some(id) = self.active_id {
-                        vec![id]
-                    } else {
-                        Vec::new()
-                    };
-                for id in ids {
-                    let _ = self.catalog.set_flag(id, fl);
-                }
-                self.refresh_catalog();
-                let lbl = match fl {
-                    1 => "留用",
-                    -1 => "淘汰",
-                    _ => "清除旗标",
-                };
-                self.notify(ctx, format!("已标记：{lbl}"));
-            }
-            if let Some(cl) = color_toggle {
-                let ids: Vec<i64> =
-                    if self.view == ViewMode::Library && !self.selected_ids.is_empty() {
-                        self.selected_ids.iter().copied().collect()
-                    } else if let Some(id) = self.active_id {
-                        vec![id]
-                    } else {
-                        Vec::new()
-                    };
-                let all_same = !ids.is_empty()
-                    && ids.iter().all(|id| {
-                        self.photos
-                            .iter()
-                            .find(|p| p.id == *id)
-                            .is_some_and(|p| p.color_label == cl)
-                    });
-                let target = if all_same { "" } else { cl };
-                for id in ids {
-                    let _ = self.catalog.set_color_label(id, target);
-                }
-                self.refresh_catalog();
-                let lbl = match target {
-                    "red" => "红色标",
-                    "yellow" => "黄色标",
-                    "green" => "绿色标",
-                    "blue" => "蓝色标",
-                    _ => "清除色标",
-                };
-                self.notify(ctx, format!("已设置：{lbl}"));
-            }
-            if vc_now {
+            if vc_now && self.focus_visible() {
                 self.create_virtual_copy_active(ctx, frame);
             }
             if enter_crop_now {
@@ -3297,7 +3356,7 @@ impl eframe::App for PortraitApp {
                         && i.key_pressed(egui::Key::ArrowRight),
                 )
             });
-            if undo_k {
+            if undo_k && self.focus_visible() {
                 if let Some(id) = self.active_id {
                     self.commit_draft_if_dirty("手动调整");
                     if self.draft_dirty {
@@ -3314,7 +3373,7 @@ impl eframe::App for PortraitApp {
                     }
                 }
             }
-            if redo_k {
+            if redo_k && self.focus_visible() {
                 if let Some(id) = self.active_id {
                     self.commit_draft_if_dirty("手动调整");
                     if self.draft_dirty {
@@ -3331,10 +3390,10 @@ impl eframe::App for PortraitApp {
                     }
                 }
             }
-            if copy_k {
+            if copy_k && self.focus_visible() {
                 self.copy_active_recipe(ctx);
             }
-            if paste_k {
+            if paste_k && self.focus_visible() {
                 self.paste_recipe_to_active(ctx, frame);
             }
             if del_k {
@@ -3354,7 +3413,7 @@ impl eframe::App for PortraitApp {
             .frame(
                 egui::Frame::NONE
                     .fill(BG_HEADER)
-                    .stroke(Stroke::new(1.0, LINE_DARK))
+                    .stroke(Stroke::new(1.0_f32, LINE_DARK))
                     .inner_margin(Margin::symmetric(16, 0)),
             )
             .show(ctx, |ui| {
@@ -3486,28 +3545,27 @@ impl eframe::App for PortraitApp {
                             }
                         }
                         // Global batch-undo entry (always accessible from Library & Develop, even in compact width!)
-                        if self.ai_rx.is_none() && self.last_batch_id.is_some() {
+                        if self.ai_rx.is_none() && self.bulk.running.is_none() && self.bulk.count > 0 {
+                            let label = format!("撤销批次 · {} 张",self.bulk.count);
                             let clicked = if compact {
-                                icon_button(
-                                    ui,
-                                    Icon::Undo,
-                                    "撤销上轮批次（一键撤回批量同步或 AI 批修）",
-                                    false,
-                                    true,
-                                )
-                                .clicked()
+                                let mut undo = false;
+                                ui.menu_button(format!("批次 · {}", self.bulk.count), |ui| {
+                                    if ui.button(&label).clicked() {
+                                        undo = true;
+                                        ui.close_menu();
+                                    }
+                                });
+                                undo
                             } else {
-                                ghost_button(ui, Some(Icon::Undo), "撤销批次", false)
-                                    .on_hover_text("一键撤回最近一次批量同步或 AI 批修")
-                                    .clicked()
+                                ghost_button(ui, Some(Icon::Undo), &label, false).clicked()
                             };
-                            if clicked {
-                                self.undo_last_batch(ctx, frame);
-                            }
+                            if clicked { self.undo_last_batch(ctx, frame); }
                         }
 
                         // Live progress capsule with per-task cancel button
-                        let (task_label, active_cancel) = if self.export_rx.is_some() {
+                        let (task_label, active_cancel) = if let Some(job)=&self.bulk.running {
+                            (Some("批量写入"),Some(&job.stop))
+                        } else if self.export_rx.is_some() {
                             (Some("导出"), self.export_cancel.as_ref())
                         } else if let Some(task)=&self.series{
                             (Some("组照处理"),Some(&task.cancel))
@@ -3654,12 +3712,17 @@ impl eframe::App for PortraitApp {
                         self.open_photo(id, frame, true);
                     }
                 }
+                self.hist_dirty |= self.develop.scope_person != self.active_person;
                 self.update_histogram(ctx, frame, false);
                 self.develop.portrait_open=false;
                 panels::show_develop(self, ctx, frame);
-                if !self.decoding && self.active_decoded.is_some() &&
-                    self.preview_models().map_bits() & !self.develop.requested_maps != 0 {
-                    self.reupload_inpainted_async(frame);
+                if !self.decoding && self.active_decoded.is_some() {
+                    let g = &self.preview_recipe().geometry;
+                    if self.preview_models().map_bits() != self.develop.requested_maps
+                        || (g.turn, g.flip_h, g.flip_v) != self.develop.requested_orientation
+                    {
+                        self.reupload_inpainted_async(frame);
+                    }
                 }
             }
         }
@@ -3689,6 +3752,7 @@ impl eframe::App for PortraitApp {
         if self.ai_rx.is_some()
             || self.import_task.is_some()
             || self.library_rx.is_some()
+            || self.bulk.running.is_some()
             || self.export_rx.is_some()
             || self.cull_rx.is_some()
             || self.probe_rx.is_some()
@@ -3715,7 +3779,7 @@ impl eframe::App for PortraitApp {
                     .show(ctx, |ui| {
                         egui::Frame::NONE
                             .fill(Color32::from_rgba_unmultiplied(28, 28, 28, 245))
-                            .stroke(Stroke::new(1.0, LINE))
+                            .stroke(Stroke::new(1.0_f32, LINE))
                             .corner_radius(CornerRadius::same(8))
                             .inner_margin(Margin::symmetric(14, 8))
                             .show(ui, |ui| {
@@ -3750,7 +3814,7 @@ impl PortraitApp {
             .frame(
                 egui::Frame::NONE
                     .fill(BG_SIDEBAR)
-                    .stroke(Stroke::new(1.0, LINE_DARK))
+                    .stroke(Stroke::new(1.0_f32, LINE_DARK))
                     .inner_margin(Margin::symmetric(12, 14)),
             )
             .show(ctx, |ui| {
@@ -3903,7 +3967,7 @@ impl PortraitApp {
                 if !self.photos.is_empty() {
                     egui::Frame::NONE
                         .fill(BG_HEADER)
-                        .stroke(Stroke::new(1.0, LINE_DARK))
+                        .stroke(Stroke::new(1.0_f32, LINE_DARK))
                         .inner_margin(Margin::symmetric(16, 7))
                         .show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
@@ -3977,12 +4041,13 @@ impl PortraitApp {
                                     for s in 1..=5u8 {
                                         let on = self.star_filter >= s;
                                         let (sr, sresp) =
-                                            ui.allocate_exact_size(Vec2::splat(17.0), Sense::click());
+                                            ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+                                        icons::focus_ring(ui,&sresp);
                                         paint_icon(
                                             ui.painter(),
-                                            sr.shrink(1.5),
+                                            sr.shrink(4.0),
                                             if on { Icon::StarFilled } else { Icon::StarOutline },
-                                            if on { WARN } else { DISABLED },
+                                            if on { WARN } else { MUTED },
                                         );
                                         if sresp
                                             .on_hover_text(format!("筛选 {s} 星及以上"))
@@ -4015,7 +4080,7 @@ impl PortraitApp {
                                             ui.painter().circle_stroke(
                                                 r.center(),
                                                 7.0,
-                                                Stroke::new(1.3, INK),
+                                                Stroke::new(1.3_f32, INK),
                                             );
                                         }
                                         if resp.on_hover_text(tip).clicked() {
@@ -4129,13 +4194,15 @@ impl PortraitApp {
                                             }
                                         }
                                     });
-                                        if !self.selected_ids.is_empty() {
+                                        let current = self.visible_photos();
+                                        let selected = current.iter().filter(|p|self.selected_ids.contains(&p.id)).count();
+                                        if selected > 0 {
                                             if icon_button(
                                                 ui,
                                                 Icon::Trash,
                                                 &format!(
                                                     "从图库移除已选 ({}) (Delete)",
-                                                    self.selected_ids.len()
+                                                    selected
                                                 ),
                                                 false,
                                                 true,
@@ -4144,17 +4211,17 @@ impl PortraitApp {
                                             {
                                                 self.remove_selected_from_catalog(ctx, frame);
                                             }
-                                            if self.selected_ids.len()>1{
+                                            if selected>1{
                                                 ui.menu_button("组照",|ui|self.series_menu(ctx,ui,frame));
                                             }
-                                            if self.selected_ids.len() > 1
-                                                && self.active_photo.is_some()
+                                            if selected > 1
+                                                && self.active_id.is_some_and(|id| self.selected_ids.contains(&id) && current.iter().any(|p|p.id==id))
                                                 && ghost_button(
                                                     ui,
                                                     Some(Icon::Sync),
                                                     &format!(
-                                                        "同步样式 ({})",
-                                                        self.selected_ids.len()
+                                                        "同步到 {} 张",
+                                                        selected - 1
                                                     ),
                                                     true,
                                                 )
@@ -4184,7 +4251,7 @@ impl PortraitApp {
                             ui.painter().rect_stroke(
                                 hero,
                                 CornerRadius::same(10),
-                                Stroke::new(1.0, LINE_SUBTLE),
+                                Stroke::new(1.0_f32, LINE_SUBTLE),
                                 egui::StrokeKind::Inside,
                             );
                             ui.allocate_new_ui(
@@ -4317,9 +4384,9 @@ impl PortraitApp {
                                             let is_sel = self.selected_ids.contains(&photo.id);
                                             let is_act = self.active_id == Some(photo.id);
                                             let stroke = if is_act {
-                                                Stroke::new(2.0, ACCENT)
+                                                Stroke::new(2.0_f32, ACCENT)
                                             } else if is_sel {
-                                                Stroke::new(1.5, Color32::from_rgb(138, 138, 138))
+                                                Stroke::new(1.5_f32, Color32::from_rgb(138, 138, 138))
                                             } else {
                                                 Stroke::NONE
                                             };
@@ -4340,11 +4407,14 @@ impl PortraitApp {
                                             if ui.is_rect_visible(img_rect) {
                                                 if let Some(tex) = self.get_or_queue_thumb_for(photo) {
                                                     draw_contained_thumb(ui, img_rect, tex, 3);
-                                                } else if self.failed_thumbs.contains(&photo.thumb_key()) {
+                                                } else if self.failed_thumbs.contains(&self.thumb_key(photo)) {
                                                     ui.painter().text(
                                                         img_rect.center(), egui::Align2::CENTER_CENTER,
                                                         "无预览 · 双击修图", FontId::proportional(FONT_SM), MUTED,
                                                     );
+                                                } else if photo.edited {
+                                                    ui.painter().text(img_rect.center(), egui::Align2::CENTER_CENTER,
+                                                        "生成编辑预览…", FontId::proportional(FONT_SM), INK_SUB);
                                                 }
                                             }
                                             // Flag / Color / Cull score subtle overlay
@@ -4432,7 +4502,7 @@ impl PortraitApp {
                                             );
                                             let mut tags = Vec::new();
                                             if photo.raw { tags.push("RAW".to_owned()); }
-                                            if photo.rev > 0 { tags.push("已修".to_owned()); }
+                                            if photo.edited { tags.push("已修".to_owned()); }
                                             if photo.stars > 0 { tags.push(format!("{} 星", photo.stars)); }
                                             if !photo.state.is_empty() { tags.push(photo.state.clone()); }
                                             if !photo.review.is_empty() { tags.push("待复核".to_owned()); }
@@ -4517,28 +4587,16 @@ impl PortraitApp {
                         );
 
                         if let Some((pid, act)) = ctx_action {
-                            if self.active_id != Some(pid) {
-                                self.deactivate_decoder();
-                            }
-                            self.active_id = Some(pid);
-                            self.active_photo = self.catalog.get_photo(pid).ok();
-                            if let Some(row) = &self.active_photo {
-                                self.draft = row.recipe.clone();
-                            }
+                            self.open_photo(pid, frame, false);
+                            if self.draft_dirty || self.active_id != Some(pid) { return; }
                             if !self.selected_ids.contains(&pid) {
                                 self.selected_ids.clear();
                                 self.selected_ids.insert(pid);
                             }
                             match act {
                                 "develop" => self.open_photo(pid, frame, true),
-                                "pick" => {
-                                    let _ = self.catalog.set_flag(pid, 1);
-                                    self.refresh_catalog();
-                                }
-                                "reject" => {
-                                    let _ = self.catalog.set_flag(pid, -1);
-                                    self.refresh_catalog();
-                                }
+                                "pick" => self.flag_card(ctx,pid,1),
+                                "reject" => self.flag_card(ctx,pid,-1),
                                 "vc" => self.create_virtual_copy_active(ctx, frame),
                                 "copy" => self.copy_active_recipe(ctx),
                                 "paste" => self.paste_recipe_to_active(ctx, frame),
@@ -4584,19 +4642,10 @@ impl PortraitApp {
                                 self.selected_ids.insert(id);
                                 self.last_clicked_id = Some(id);
                             }
-                            if self.active_id != Some(id) {
-                                self.commit_draft_if_dirty_with_frame("手动调整", Some(frame)); if self.draft_dirty {return;}
-                                self.settle_taste_profile(false);
-                            }
-                            self.active_id = Some(id);
-                            self.active_photo = self.catalog.get_photo(id).ok();
-                            if let Some(row) = &self.active_photo {
-                                self.draft = row.recipe.clone();
-                            }
-                            self.draft_dirty = false;
-                            self.ai_preview_overlay = None;
-                            self.deactivate_decoder();
-                            self.refresh_undo_cache();
+                            let focus = if self.selected_ids.contains(&id) {id} else {
+                                visible.iter().find(|p| self.selected_ids.contains(&p.id)).map_or(id, |p|p.id)
+                            };
+                            self.open_photo(focus, frame, false);
                         }
                     });
             });
@@ -4652,32 +4701,51 @@ impl PortraitApp {
                             .color(INK),
                     );
                     ui.label(
-                        egui::RichText::new(format!(
-                            "· 同步缩放 {:.0}%",
-                            self.compare_zoom * 100.0
-                        ))
+                        egui::RichText::new(if self.compare_native {
+                            "· 原片像素 1∶1".to_owned()
+                        } else {
+                            format!("· 代理预览 · 适屏 ×{:.1}", self.compare_zoom)
+                        })
                         .font(FontId::monospace(FONT_SM))
                         .color(MUTED),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        if ghost_button(ui, None, "适屏", self.compare_zoom <= 1.05).clicked() {
+                        if ghost_button(
+                            ui,
+                            None,
+                            "适屏",
+                            !self.compare_native && self.compare_zoom <= 1.05,
+                        )
+                        .clicked()
+                        {
+                            self.compare_native = false;
                             self.compare_zoom = 1.0;
                             self.compare_pan = [0.0, 0.0];
                         }
                         if ghost_button(
                             ui,
                             None,
-                            "200% 对焦核查",
-                            self.compare_zoom >= 1.9,
+                            "适屏 ×2",
+                            !self.compare_native && self.compare_zoom >= 1.9,
                         )
-                        .on_hover_text("按需加载最长边 1600 像素的预览。RAW 使用内嵌预览。")
+                        .on_hover_text("按需加载最长边 2560 像素的预览。")
                         .clicked()
                         {
+                            self.compare_native = false;
                             self.compare_zoom = if self.compare_zoom >= 1.9 { 1.0 } else { 2.0 };
                             if self.compare_zoom <= 1.01 {
                                 self.compare_pan = [0.0, 0.0];
                             }
+                        }
+                        if ghost_button(ui, None, "原片 1∶1", self.compare_native)
+                            .on_hover_text(
+                                "一个照片像素对应一个屏幕像素。拖动后松开可检查其他位置。",
+                            )
+                            .clicked()
+                        {
+                            self.compare_native = true;
+                            self.compare_zoom = 1.;
                         }
                     });
                 });
@@ -4702,14 +4770,14 @@ impl PortraitApp {
                             let Some(photo) = compare_list.get(idx) else {
                                 continue;
                             };
-                            let border = if photo.flag > 0 {
-                                Stroke::new(1.8, OK)
+                            let border = if self.active_id == Some(photo.id) {
+                                Stroke::new(2.0_f32, ACCENT)
+                            } else if photo.flag > 0 {
+                                Stroke::new(1.8_f32, OK)
                             } else if photo.flag < 0 {
-                                Stroke::new(1.8, ERR)
-                            } else if self.active_id == Some(photo.id) {
-                                Stroke::new(1.8, ACCENT)
+                                Stroke::new(1.8_f32, ERR)
                             } else {
-                                Stroke::new(1.0, LINE_SUBTLE)
+                                Stroke::new(1.0_f32, LINE_SUBTLE)
                             };
                             egui::Frame::NONE
                                 .fill(BG_HEADER)
@@ -4732,6 +4800,7 @@ impl PortraitApp {
                                             if resp.hovered() {
                                                 let sc = ctx.input(|i| i.raw_scroll_delta.y);
                                                 if sc.abs() > 0.1 {
+                                                    self.compare_native = false;
                                                     let old_z = self.compare_zoom;
                                                     let f =
                                                         if sc > 0.0 { 1.16 } else { 1.0 / 1.16 };
@@ -4757,7 +4826,15 @@ impl PortraitApp {
                                                         if new_z <= 1.02 { 1.0 } else { new_z };
                                                 }
                                             }
-                                            if resp.dragged() && self.compare_zoom > 1.01 {
+                                            if resp.dragged() && self.compare_native {
+                                                let d = resp.drag_delta();
+                                                self.compare_pan[0] = (self.compare_pan[0]
+                                                    - d.x / img_rect.width())
+                                                .clamp(-0.5, 0.5);
+                                                self.compare_pan[1] = (self.compare_pan[1]
+                                                    - d.y / img_rect.height())
+                                                .clamp(-0.5, 0.5);
+                                            } else if resp.dragged() && self.compare_zoom > 1.01 {
                                                 let d = resp.drag_delta();
                                                 let max_p = (1.0 - 1.0 / self.compare_zoom) * 0.5;
                                                 self.compare_pan[0] = (self.compare_pan[0]
@@ -4768,6 +4845,9 @@ impl PortraitApp {
                                                         / (img_rect.height() * self.compare_zoom))
                                                     .clamp(-max_p, max_p);
                                             }
+                                            if resp.clicked() && self.active_id != Some(photo.id) {
+                                                self.open_photo(photo.id, frame, false);
+                                            }
                                             if resp.double_clicked() {
                                                 open_dev = Some(photo.id);
                                             }
@@ -4776,18 +4856,39 @@ impl PortraitApp {
                                                 CornerRadius::same(4),
                                                 BG_STAGE,
                                             );
-                                            // Render the same recipe at both comparison scales.
-                                            let need_hires =
-                                                self.compare_zoom > 1.05 || photo.rev > 0;
-                                            let hires_tex = if need_hires {
-                                                self.get_or_queue_compare_hires(photo).cloned()
+                                            let window = self.compare_native.then(|| compare::PixelWindow::new(
+                                                img_rect,ctx.pixels_per_point(),self.compare_pan));
+                                            let key = self.compare_key(photo,window);
+                                            let need_hires = self.compare_native || self.compare_zoom > 1.05 || photo.edited;
+                                            let dragging = self.compare_native && ctx.dragged_id().is_some();
+                                            let hires = if need_hires && !dragging {
+                                                self.compare_image(photo, window, &key)
                                             } else {
                                                 None
                                             };
-                                            let tex_opt = hires_tex.or_else(|| {
-                                                self.get_or_queue_thumb_for(photo).cloned()
-                                            });
-                                            if let Some(tex) = tex_opt {
+                                            if self.compare_native {
+                                                if let Some(tex) = hires {
+                                                    compare::PixelWindow::draw(ui, img_rect, &tex);
+                                                } else {
+                                                    let info = if dragging {
+                                                        "松开查看原片"
+                                                    } else if self
+                                                        .compare_hires_failed
+                                                        .contains(&key)
+                                                    {
+                                                        "原片读取失败，请检查来源或设备上限"
+                                                    } else {
+                                                        "正在载入原片…"
+                                                    };
+                                                    ui.painter().text(
+                                                        img_rect.center(),
+                                                        egui::Align2::CENTER_CENTER,
+                                                        info,
+                                                        FontId::proportional(FONT_SM),
+                                                        INK_SUB,
+                                                    );
+                                                }
+                                            } else if let Some(tex) = hires.or_else(|| self.get_or_queue_thumb_for(photo).cloned()) {
                                                 let vw = 1.0 / self.compare_zoom;
                                                 let vh = 1.0 / self.compare_zoom;
                                                 let cx = (0.5 + self.compare_pan[0])
@@ -4819,12 +4920,9 @@ impl PortraitApp {
                                                     Color32::WHITE,
                                                 );
                                             }
-                                            if need_hires
-                                                && self.compare_hires_loading.contains(&format!(
-                                                    "{}:{}",
-                                                    photo.id,
-                                                    photo.thumb_key()
-                                                ))
+                                            if !self.compare_native
+                                                && need_hires
+                                                && self.compare_hires_loading.contains(&key)
                                             {
                                                 let br = Rect::from_min_size(
                                                     img_rect.min + Vec2::new(8.0, 8.0),
@@ -4917,8 +5015,12 @@ impl PortraitApp {
                 }
 
                 if let Some((pid, fl)) = set_flag_req {
-                    let _ = self.catalog.set_flag(pid, fl);
-                    self.refresh_catalog();
+                    if self.active_id != Some(pid) {
+                        self.open_photo(pid, frame, false);
+                    }
+                    if self.active_id == Some(pid) {
+                        self.mark(ctx, bulk::Action::Flag(fl));
+                    }
                 }
                 if let Some(pid) = open_dev {
                     self.open_photo(pid, frame, true);
@@ -4945,7 +5047,7 @@ impl PortraitApp {
             .show(ctx, |ui| {
                 egui::Frame::NONE
                     .fill(BG_PANEL)
-                    .stroke(Stroke::new(1.0, LINE))
+                    .stroke(Stroke::new(1.0_f32, LINE))
                     .corner_radius(CornerRadius::same(10))
                     .inner_margin(Margin::same(20))
                     .show(ui, |ui| {
@@ -5060,7 +5162,7 @@ impl PortraitApp {
             .show(ctx, |ui| {
                 egui::Frame::NONE
                     .fill(BG_PANEL)
-                    .stroke(Stroke::new(1.0, LINE))
+                    .stroke(Stroke::new(1.0_f32, LINE))
                     .corner_radius(CornerRadius::same(10))
                     .inner_margin(Margin::same(22))
                     .show(ui, |ui| {
@@ -5155,43 +5257,26 @@ impl PortraitApp {
     }
 
     fn show_consent_modal(&mut self, ctx: &egui::Context) {
-        let screen = ctx.screen_rect();
-        egui::Area::new(egui::Id::new("consent_scrim"))
-            .fixed_pos(screen.min)
-            .order(egui::Order::Middle)
-            .show(ctx, |ui| {
-                let (_, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-                ui.painter().rect_filled(
-                    screen,
-                    0.0,
-                    Color32::from_rgba_unmultiplied(0, 0, 0, 175),
-                );
-                if resp.clicked() {
-                    self.pending_consent_prompt = None;
-                }
-            });
-
-        egui::Area::new(egui::Id::new("consent_dialog"))
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .order(egui::Order::Foreground)
-            .show(ctx, |ui| {
-                egui::Frame::NONE
-                    .fill(BG_PANEL)
-                    .stroke(Stroke::new(1.0, LINE))
-                    .corner_radius(CornerRadius::same(10))
-                    .inner_margin(Margin::same(22))
-                    .show(ui, |ui| {
-                        ui.set_width(430.0);
-                        ui.horizontal(|ui| {
-                            let (ir, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-                            paint_icon(ui.painter(), ir, Icon::Sparkles, ACCENT);
-                            ui.label(
-                                egui::RichText::new("确认向云端模型发送预览图")
-                                    .font(bold_font(FONT_LG))
-                                    .color(INK),
-                            );
-                        });
-                        ui.add_space(10.0);
+        let mut approved = false;
+        let mut cancelled = false;
+        let response = egui::Modal::new("consent_dialog".into()).show(ctx, |ui| {
+            egui::Frame::NONE
+                .fill(BG_PANEL)
+                .inner_margin(Margin::same(14))
+                .show(ui, |ui| {
+                    ui.set_width(430.);
+                    ui.label(egui::RichText::new("确认本次 AI 请求").font(bold_font(FONT_LG)));
+                    let current = self.active_photo.as_ref().map_or("未选中", |p| p.name.as_str());
+                    ui.label(format!("主照片 · {current}"));
+                    if let Some(name) = self.reference_path.as_deref().and_then(|p| p.file_name()) {
+                        ui.label(format!("参考照片 · {}", name.to_string_lossy()));
+                    }
+                    let mode = match self.guard.policy.mode {
+                        crate::harness::pi::Mode::Advice => "只点评",
+                        crate::harness::pi::Mode::Preview => "出预览",
+                        crate::harness::pi::Mode::Apply => "直接应用",
+                    };
+                    ui.label(format!("处理方式 · {mode}"));
                         let scope_desc = if self.workspace_mode {
                             format!("多张模式 · 本轮最多 {} 张 · 已确认和跳过受保护",self.ai_targets().len())
                         } else {
@@ -5204,32 +5289,31 @@ impl PortraitApp {
                         };
                         ui.label(
                             egui::RichText::new(format!(
-                                "服务地址：{}\n当前模型：{}\n作用范围：{}{}\n\n发送内容：压缩预览图、必要的局部抽样图、直方图/美学统计与基础 EXIF/文件名（不上传完整原片或本机完整目录路径）。",
+                                "服务地址：{}\n当前模型：{}\n作用范围：{}{}\n\n发送内容：本次指令、同服务会话上下文、压缩预览图、必要的局部抽样图、直方图/美学统计与基础 EXIF/文件名（不上传完整原片或本机完整目录路径）。",
                                 self.provider_cfg.url, self.provider_cfg.model, scope_desc, ref_desc
                             ))
                             .size(FONT_SM)
                             .color(INK_SUB),
                         );
+                        if self.session.foreign_to(&self.service_id()) {
+                            ui.label("已切换服务或模型。默认开始新会话，旧记录留在本地。");
+                            ui.checkbox(&mut self.include_prior_session, "本次也发送旧会话的文字上下文");
+                        }
                         ui.add_space(16.0);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if primary_button(ui, Some(Icon::Check), "授权并开始", true).clicked() {
-                                if let Some(prompt) = self.pending_consent_prompt.take() {
-                                    self.consented_scopes.insert((
-                                        self.provider_cfg.url.clone(),
-                                        self.provider_cfg.model.clone(),
-                                        self.workspace_mode,
-                                        self.reference_path.is_some(),
-                                    ));
-                                    self.launch_ai_run(ctx, prompt);
-                                }
-                            }
-                            ui.add_space(8.0);
-                            if ghost_button(ui, None, "取消", false).clicked() {
-                                self.pending_consent_prompt = None;
-                            }
+                            approved = primary_button(ui, Some(Icon::Check), "授权并开始", true).clicked();
+                            cancelled = ghost_button(ui, None, "取消", false).clicked();
                         });
-                    });
-            });
+                });
+        });
+        if cancelled || response.should_close() {
+            self.pending_consent_prompt = None;
+            self.include_prior_session = false;
+        } else if approved {
+            if let Some(prompt) = self.pending_consent_prompt.take() {
+                self.launch_ai_run(ctx, prompt);
+            }
+        }
     }
 
     fn show_settings_modal(&mut self, ctx: &egui::Context, _frame: &eframe::Frame) {
@@ -5256,7 +5340,7 @@ impl PortraitApp {
             .show(ctx, |ui| {
                 egui::Frame::NONE
                     .fill(BG_PANEL)
-                    .stroke(Stroke::new(1.0, LINE))
+                    .stroke(Stroke::new(1.0_f32, LINE))
                     .corner_radius(CornerRadius::same(10))
                     .inner_margin(Margin::same(22))
                     .show(ui, |ui| {
@@ -5523,7 +5607,7 @@ impl PortraitApp {
                                 self.has_saved_key = false;
                                 self.reset_models(false);
                                 self.draft_key_input.clear();
-                                self.consented_scopes.clear();
+                                self.include_prior_session = false;
                                 self.settings_status = ("已清除本地密钥与模型配置".into(), false);
                             }
 
@@ -5606,7 +5690,7 @@ impl PortraitApp {
             .show(ctx, |ui| {
                 egui::Frame::NONE
                     .fill(BG_PANEL)
-                    .stroke(Stroke::new(1.0, LINE))
+                    .stroke(Stroke::new(1.0_f32, LINE))
                     .corner_radius(CornerRadius::same(10))
                     .inner_margin(Margin::same(22))
                     .show(ui, |ui| {
@@ -5855,7 +5939,7 @@ fn sidebar_row(
                 Pos2::new(rect.left() + 2.0, rect.top() + 7.0),
                 Pos2::new(rect.left() + 2.0, rect.bottom() - 7.0),
             ],
-            Stroke::new(2.0, ACCENT),
+            Stroke::new(2.0_f32, ACCENT),
         );
     }
     let fg = if active { SEL_TEXT } else { INK_SUB };
