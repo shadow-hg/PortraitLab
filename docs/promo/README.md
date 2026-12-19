@@ -21,5 +21,3 @@
 ## 演示说明
 
 本片使用 AI 生成的虚构人像和海岸样片。为便于复现，片中模型的回复由本地程序模拟。修图、三种调色方案、批量同步和导出均由 PortraitLab 实际完成。片中的对比滑线、标注与色轮用于说明画面变化。
-
-[制作工程、素材与字体许可](https://github.com/shadow-hg/PortraitLab/tree/promo/film-kit/docs/promo#制作工程)
